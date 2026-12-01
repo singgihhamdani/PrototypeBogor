@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { 
   Building2, Search, Plus, Download, Eye, ChevronRight, ChevronLeft,
   Award, ShieldCheck, FileSpreadsheet, Database as DbIcon,
@@ -9,15 +9,22 @@ import Link from "next/link";
 import { exportToSpreadsheet } from "@/lib/export-utils";
 import { TEMPLATE_BUJK } from "@/lib/sipjaki-templates";
 import BatchImportModal from "@/components/common/batch-import-modal";
-import { ModalForm } from "@/components/common";
+import { ModalForm, BulkActionBar, BulkDeleteDialog } from "@/components/common";
 import { 
-  fetchBUJKList, createBUJK, importBUJKMasterDetailBatch, checkNIBExists,
+  fetchBUJKList, createBUJK, importBUJKMasterDetailBatch, bulkDeleteBUJK, checkNIBExists,
   DataSourceStatus
 } from "@/lib/services/master-data";
 import { groupAndDeduplicateBUJKRows } from "@/lib/bujk-import-parser";
 import { createClient } from "@/lib/supabase/client";
+import { useAuth } from "@/lib/mock-auth";
+import { canBulkDelete } from "@/lib/auth-types";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 export default function BUJKPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "bujk");
+
   const [bujkList, setBujkList] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [dataStatus, setDataStatus] = useState<DataSourceStatus>({ 
@@ -29,6 +36,8 @@ export default function BUJKPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nibWarning, setNibWarning] = useState<string | null>(null);
   const [importFeedback, setImportFeedback] = useState<{
@@ -150,10 +159,53 @@ export default function BUJKPage() {
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safeCurrentPage = Math.min(currentPage, totalPages);
-  const paginatedList = filtered.slice(
-    (safeCurrentPage - 1) * PAGE_SIZE,
-    safeCurrentPage * PAGE_SIZE
+  const paginatedList = useMemo(
+    () => filtered.slice((safeCurrentPage - 1) * PAGE_SIZE, safeCurrentPage * PAGE_SIZE),
+    [filtered, safeCurrentPage]
   );
+
+  const filteredIds = useMemo(() => filtered.map((b) => b.id), [filtered]);
+  const pageIds = useMemo(() => paginatedList.map((b) => b.id), [paginatedList]);
+  const selection = useTableSelection(filteredIds);
+  const selectedBujkItems = useMemo(
+    () => filtered.filter((b) => selection.isSelected(b.id)),
+    [filtered, selection]
+  );
+  const isAllPageSelected = allowBulkDelete && selection.isAllPageSelected(pageIds);
+  const isSomePageSelected = allowBulkDelete && selection.isSomePageSelected(pageIds);
+  const allFilteredSelected =
+    allowBulkDelete && filteredIds.length > 0 && filteredIds.every((id) => selection.isSelected(id));
+
+  const handleBulkDeleteConfirm = async () => {
+    if (!allowBulkDelete || selectedBujkItems.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = selectedBujkItems.map((b) => b.id);
+      const res = await bulkDeleteBUJK(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setBujkList((prev) => prev.filter((b) => !idSet.has(b.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Master Data BUJK",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Admin Dinas",
+          status: "success",
+          details: `Hapus massal ${ids.length} BUJK (${selectedBujkItems.slice(0, 4).map((b) => b.name).join(", ")}${ids.length > 4 ? ", ..." : ""})`
+        });
+        selection.clearSelection();
+        setShowBulkDeleteDialog(false);
+        alert(`${ids.length} data BUJK terpilih berhasil dihapus.`);
+      } else {
+        alert(res.error || "Gagal menghapus data BUJK terpilih");
+      }
+    } catch (err: any) {
+      alert("Terjadi kesalahan: " + err.message);
+    } finally {
+      setIsBulkDeleting(false);
+    }
+  };
 
   const stats = [
     { label: "Total BUJK Terdaftar", value: bujkList.length, sub: "Tervalidasi OSS & LPJK", color: "#0F2E5C", bg: "#EBF2FA", icon: Building2 },
@@ -533,6 +585,37 @@ export default function BUJKPage() {
         </div>
       </div>
 
+      {/* Bilah Aksi Multiple Select */}
+      {allowBulkDelete && selection.selectedCount > 0 && (
+        <BulkActionBar
+          selectedCount={selection.selectedCount}
+          entityLabel="BUJK"
+          onClearSelection={selection.clearSelection}
+          onDeleteClick={() => setShowBulkDeleteDialog(true)}
+          disabled={isBulkDeleting}
+          extraActions={
+            filtered.length > paginatedList.length && !allFilteredSelected ? (
+              <button
+                type="button"
+                onClick={() => selection.togglePage(filteredIds, true)}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: "8px",
+                  border: "1px solid #93C5FD",
+                  backgroundColor: "#FFFFFF",
+                  color: "#1E40AF",
+                  fontSize: "11px",
+                  fontWeight: 800,
+                  cursor: "pointer"
+                }}
+              >
+                Pilih semua {filtered.length} hasil terfilter
+              </button>
+            ) : undefined
+          }
+        />
+      )}
+
       {/* Enterprise Data Table */}
       <div 
         style={{
@@ -547,6 +630,26 @@ export default function BUJKPage() {
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
             <thead>
               <tr style={{ backgroundColor: "#F8FAFC", borderBottom: "2px solid #E2E8F0", textAlign: "left" }}>
+                {allowBulkDelete && (
+                  <th style={{ padding: "14px 12px 14px 18px", width: "44px", textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua BUJK di halaman ini"
+                      disabled={loading || pageIds.length === 0}
+                      checked={isAllPageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = isSomePageSelected;
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      style={{
+                        width: "16px",
+                        height: "16px",
+                        accentColor: "#0F2E5C",
+                        cursor: loading || pageIds.length === 0 ? "not-allowed" : "pointer"
+                      }}
+                    />
+                  </th>
+                )}
                 <th style={{ padding: "14px 18px", fontWeight: 800, color: "#475569", textTransform: "uppercase", fontSize: "11px", letterSpacing: "0.5px", width: "50px" }}>NO</th>
                 <th style={{ padding: "14px 18px", fontWeight: 800, color: "#475569", textTransform: "uppercase", fontSize: "11px", letterSpacing: "0.5px" }}>NAMA BADAN USAHA & PIMPINAN</th>
                 <th style={{ padding: "14px 18px", fontWeight: 800, color: "#475569", textTransform: "uppercase", fontSize: "11px", letterSpacing: "0.5px" }}>BENTUK</th>
@@ -561,7 +664,7 @@ export default function BUJKPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 10 : 9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "10px" }}>
                       <Loader2 style={{ width: "20px", height: "20px", animation: "spin 1s linear infinite" }} />
                       <span style={{ fontWeight: 600 }}>Memuat data BUJK dari {dataStatus.message}...</span>
@@ -570,16 +673,33 @@ export default function BUJKPage() {
                 </tr>
               ) : paginatedList.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 10 : 9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
                     Tidak ada data BUJK yang sesuai dengan kriteria pencarian.
                   </td>
                 </tr>
               ) : (
-                paginatedList.map((b, i) => (
+                paginatedList.map((b, i) => {
+                  const isRowSelected = allowBulkDelete && selection.isSelected(b.id);
+                  return (
                   <tr 
                     key={b.id} 
-                    style={{ borderBottom: "1px solid #F1F5F9", transition: "background-color 0.15s ease" }}
+                    style={{
+                      borderBottom: "1px solid #F1F5F9",
+                      backgroundColor: isRowSelected ? "#EFF6FF" : undefined,
+                      transition: "background-color 0.15s ease"
+                    }}
                   >
+                    {allowBulkDelete && (
+                      <td style={{ padding: "16px 12px 16px 18px", textAlign: "center" }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih ${b.name}`}
+                          checked={isRowSelected}
+                          onChange={(e) => selection.toggleRow(b.id, e.target.checked)}
+                          style={{ width: "16px", height: "16px", accentColor: "#0F2E5C", cursor: "pointer" }}
+                        />
+                      </td>
+                    )}
                     <td style={{ padding: "16px 18px", color: "#64748B", fontWeight: 600 }}>
                       {(safeCurrentPage - 1) * PAGE_SIZE + i + 1}
                     </td>
@@ -605,6 +725,7 @@ export default function BUJKPage() {
 
                     <td style={{ padding: "16px 18px" }}>
                       <span 
+                        data-testid="bujk-qualification-badge"
                         style={{
                           display: "inline-block",
                           borderRadius: "9999px",
@@ -679,7 +800,8 @@ export default function BUJKPage() {
                       </Link>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -966,6 +1088,23 @@ export default function BUJKPage() {
         sampleRows={TEMPLATE_BUJK.sampleRows}
         template={TEMPLATE_BUJK}
         onCommit={handleBatchCommit}
+      />
+
+      {/* Dialog Konfirmasi Hapus Massal BUJK */}
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteDialog}
+        onClose={() => !isBulkDeleting && setShowBulkDeleteDialog(false)}
+        onConfirm={handleBulkDeleteConfirm}
+        entityLabel="BUJK"
+        isLoading={isBulkDeleting}
+        requireConfirmWordForLargeBatch={true}
+        largeBatchThreshold={5}
+        warningText="Badan Usaha Jasa Konstruksi (BUJK) yang dipilih akan dihapus permanen beserta seluruh rincian KBLI & SBU terkait (cascade delete), dan tautannya pada riwayat paket pekerjaan akan dilepaskan."
+        items={selectedBujkItems.map((b) => ({
+          id: b.id,
+          label: b.name,
+          subLabel: `NIB: ${b.nib} • ${b.sbuCount} SBU Aktif`
+        }))}
       />
     </div>
   );

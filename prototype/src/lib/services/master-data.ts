@@ -36,9 +36,44 @@ export interface DataSourceStatus {
 
 const LOCAL_BUJK_CACHE_KEY = "ciptabintar_bujk_master_v1";
 const LOCAL_BUJK_SBU_CACHE_KEY = "ciptabintar_bujk_sbu_v1";
+const LOCAL_BUJK_DELETED_IDS_KEY = "ciptabintar_bujk_deleted_ids_v1";
 
 let memoryBujkCache: BUJKItem[] | null = null;
 let memoryBujkSbuCache: BUJKSbuItem[] | null = null;
+let memoryDeletedBujkIds: Set<string> | null = null;
+
+function readOfflineDeletedBujkIds(): Set<string> {
+  if (memoryDeletedBujkIds) return memoryDeletedBujkIds;
+  const ids = new Set<string>();
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_BUJK_DELETED_IDS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as string[];
+        if (Array.isArray(parsed)) {
+          parsed.forEach((id) => {
+            if (id) ids.add(String(id));
+          });
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+  memoryDeletedBujkIds = ids;
+  return memoryDeletedBujkIds;
+}
+
+function writeOfflineDeletedBujkIds(ids: Set<string>) {
+  memoryDeletedBujkIds = ids;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(LOCAL_BUJK_DELETED_IDS_KEY, JSON.stringify(Array.from(ids)));
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+}
 
 export function getTodayISODate(): string {
   const now = new Date();
@@ -100,12 +135,15 @@ function mapJsonToBUJKItem(b: (typeof bujkFallback)[number]): BUJKItem {
 }
 
 function readOfflineBujkMaster(): BUJKItem[] {
-  if (memoryBujkCache) return memoryBujkCache;
+  const deletedIds = readOfflineDeletedBujkIds();
+  if (memoryBujkCache) return memoryBujkCache.filter((m) => !deletedIds.has(m.id));
 
   const baseMap = new Map<string, BUJKItem>();
   bujkFallback.forEach((b) => {
     const item = mapJsonToBUJKItem(b);
-    baseMap.set(item.nib.trim(), item);
+    if (!deletedIds.has(item.id)) {
+      baseMap.set(item.nib.trim(), item);
+    }
   });
 
   if (typeof window !== "undefined") {
@@ -115,7 +153,9 @@ function readOfflineBujkMaster(): BUJKItem[] {
         const parsed = JSON.parse(raw) as BUJKItem[];
         if (Array.isArray(parsed)) {
           parsed.forEach((item) => {
-            if (item?.nib) baseMap.set(item.nib.trim(), item);
+            if (item?.nib && !deletedIds.has(item.id)) {
+              baseMap.set(item.nib.trim(), item);
+            }
           });
         }
       }
@@ -517,6 +557,11 @@ export async function createBUJK(item: BUJKInsert): Promise<{ success: boolean; 
     updated_at: nowIso
   };
 
+  const deletedIds = readOfflineDeletedBujkIds();
+  if (deletedIds.has(created.id)) {
+    deletedIds.delete(created.id);
+    writeOfflineDeletedBujkIds(deletedIds);
+  }
   const existing = readOfflineBujkMaster();
   writeOfflineBujkMaster([...existing, created]);
 
@@ -855,6 +900,16 @@ export async function importBUJKMasterDetailBatch(
     }
   });
 
+  const deletedIds = readOfflineDeletedBujkIds();
+  let deletedChanged = false;
+  masterMap.forEach((m) => {
+    if (deletedIds.has(m.id)) {
+      deletedIds.delete(m.id);
+      deletedChanged = true;
+    }
+  });
+  if (deletedChanged) writeOfflineDeletedBujkIds(deletedIds);
+
   writeOfflineBujkMaster(Array.from(masterMap.values()));
   writeOfflineBujkSbu(allSbu);
 
@@ -864,6 +919,59 @@ export async function importBUJKMasterDetailBatch(
     sbuInsertedCount: newSbuInserted,
     sbuSkippedDuplicateCount: inBatchSkipped + existingSkipped
   };
+}
+
+export async function deleteBUJK(id: string): Promise<{ success: boolean; error?: string }> {
+  const res = await bulkDeleteBUJK([id]);
+  return { success: res.success, error: res.error };
+}
+
+export async function bulkDeleteBUJK(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  const uniqueIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const chunkSize = 100;
+        for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+          const chunk = uniqueIds.slice(i, i + chunkSize);
+          const { error } = await (client.from("bujk") as any)
+            .delete()
+            .in("id", chunk);
+
+          if (error) throw error;
+        }
+        return { success: true, count: uniqueIds.length };
+      }
+    } catch (err: any) {
+      console.error("Error bulk deleting BUJK on Supabase:", err);
+      return { success: false, count: 0, error: err.message || "Gagal menghapus data BUJK terpilih" };
+    }
+  }
+
+  // Fallback offline store: hapus master BUJK & lakukan cascade delete ke bujk_sbu lokal
+  const idSet = new Set(uniqueIds);
+  const currentMasters = readOfflineBujkMaster();
+  const removedNibs = new Set(
+    currentMasters.filter((m) => idSet.has(m.id)).map((m) => m.nib.trim())
+  );
+
+  const nextMasters = currentMasters.filter((m) => !idSet.has(m.id));
+  const nextSbu = readOfflineBujkSbu().filter(
+    (s) => !idSet.has(s.bujk_id) && !removedNibs.has(s.nib.trim())
+  );
+
+  const deletedIds = readOfflineDeletedBujkIds();
+  uniqueIds.forEach((id) => deletedIds.add(id));
+  writeOfflineDeletedBujkIds(deletedIds);
+  writeOfflineBujkMaster(nextMasters);
+  writeOfflineBujkSbu(nextSbu);
+
+  return { success: true, count: uniqueIds.length };
 }
 
 // =============================================================================

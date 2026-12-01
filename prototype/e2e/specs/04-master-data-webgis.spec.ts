@@ -34,7 +34,7 @@ test.describe('Suite 4: Master Data BUJK & WebGIS Interaktif', () => {
     await filterBesarBtn.click();
 
     // Baris tabel yang tampil harus berkualifikasi Besar
-    const firstBadge = superAdminPage.locator('table tbody td:nth-child(5)').first();
+    const firstBadge = superAdminPage.getByTestId('bujk-qualification-badge').first();
     await expect(firstBadge).toBeVisible();
     await expect(firstBadge).toContainText('Besar');
 
