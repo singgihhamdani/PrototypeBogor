@@ -1,15 +1,27 @@
 "use client";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { 
   Building2, Package, GraduationCap, ShieldCheck, TrendingUp, 
   Download, FileBarChart, Calendar, Landmark, CheckCircle2, 
   MapPin, ArrowUpRight, BarChart3, PieChart, Sparkles, AlertCircle
 } from "lucide-react";
 import { useResponsive } from "@/lib/use-responsive";
+import { fetchDashboardStats, DashboardStats } from "@/lib/services/master-data";
 
 export default function ExecutiveDashboardView() {
   const [downloading, setDownloading] = useState(false);
+  const [stats, setStats] = useState<DashboardStats | null>(null);
   const { isMobile, isMounted } = useResponsive();
+
+  useEffect(() => {
+    let active = true;
+    fetchDashboardStats("2026").then((res) => {
+      if (active) setStats(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleExport = (format: "PDF" | "Excel") => {
     setDownloading(true);
@@ -19,42 +31,51 @@ export default function ExecutiveDashboardView() {
     }, 1200);
   };
 
+  const isReady = Boolean(stats);
   const executiveKpis = [
     {
-      label: "Total Belanja Konstruksi APBD",
-      value: "Rp 420,8 M",
-      sub: "342 Paket Terkontrak TA 2026",
-      trend: "+14.2% YoY",
-      icon: Landmark,
+      label: "Total BUJK Terdaftar",
+      value: isReady ? `${stats!.bujk.total} BUJK` : "...",
+      sub: isReady
+        ? `${stats!.bujk.besar} Besar · ${stats!.bujk.menengah} Menengah · ${stats!.bujk.kecil} Kecil · ${stats!.bujk.spesialis} Spesialis`
+        : "Memuat data BUJK...",
+      trend: isReady ? (stats!.source === "supabase" ? "PostgreSQL (Live)" : "Data Lokal") : "Memuat...",
+      icon: Building2,
       color: "#0F2E5C",
       bg: "#EBF2FA"
     },
     {
-      label: "Indeks Kepatuhan Jakon Daerah",
-      value: "74.8 / 100",
-      sub: "Rata-rata 40 Kecamatan (Tertib Baik)",
-      trend: "+6.5 Poin",
-      icon: ShieldCheck,
-      color: "#059669",
-      bg: "#ECFDF5"
+      label: "Paket Konstruksi TA 2026",
+      value: isReady ? `Rp ${stats!.paket.nilaiTotalMiliar} M` : "...",
+      sub: isReady ? `${stats!.paket.total} Paket (${stats!.paket.pelaksanaan} Pelaksanaan)` : "Memuat paket konstruksi...",
+      trend: isReady ? `${stats!.paket.selesai} Selesai` : "Memuat...",
+      icon: Landmark,
+      color: "#1E40AF",
+      bg: "#EFF6FF"
     },
     {
-      label: "Realisasi Sertifikasi TKK",
-      value: "4.850 Org",
-      sub: "97.0% dari Target 5.000 Tenaga Kerja",
-      trend: "Tercapai",
+      label: "Sertifikasi TKK & Pelatihan",
+      value: isReady ? `${stats!.tkk.total} TKK` : "...",
+      sub: isReady
+        ? `${stats!.tkk.percent}% dari Target ${stats!.tkk.target}${stats!.tkk.pesertaTerdaftar > 0 ? ` · ${stats!.tkk.pesertaTerdaftar} Peserta` : ""}`
+        : "Memuat data TKK...",
+      trend: isReady ? `${stats!.tkk.percent}% Target` : "Memuat...",
       icon: GraduationCap,
       color: "#D97706",
       bg: "#FFFBEB"
     },
     {
       label: "Tingkat Keselamatan Kerja K3",
-      value: "100%",
-      sub: "Zero Fatal Accident Terjaga",
-      trend: "Aman",
-      icon: CheckCircle2,
-      color: "#0F2E5C",
-      bg: "#F1F5F9"
+      value: isReady ? `${stats!.fatalitas.total} Fatalitas` : "...",
+      sub: isReady
+        ? (stats!.fatalitas.totalInsiden > 0
+            ? `${stats!.fatalitas.lukaBerat} Luka Berat · ${stats!.fatalitas.lukaRingan} Luka Ringan · ${stats!.fatalitas.nirKorban} Near Miss`
+            : "Zero Incident Terjaga TA 2026")
+        : "Memuat data K3...",
+      trend: isReady ? (stats!.fatalitas.total === 0 ? "0 Fatal" : "Waspada") : "Memuat...",
+      icon: ShieldCheck,
+      color: isReady && stats!.fatalitas.lukaBerat > 0 ? "#D97706" : "#059669",
+      bg: isReady && stats!.fatalitas.lukaBerat > 0 ? "#FFFBEB" : "#ECFDF5"
     }
   ];
 
@@ -137,7 +158,7 @@ export default function ExecutiveDashboardView() {
               Ringkasan Kinerja & Kepatuhan Jasa Konstruksi TA 2026
             </h1>
             <p style={{ fontSize: isMounted && isMobile ? "12px" : "14px", color: "#D1FAE5", margin: 0, maxWidth: "820px", lineHeight: 1.5 }}>
-              Laporan strategis pimpinan daerah mengenai efektivitas 5 Pilar Pembinaan Jasa Konstruksi, status 342 paket pekerjaan DPU, serta kepatuhan 1.240 BUJK di 40 Kecamatan se-Kabupaten Bogor.
+              Laporan strategis pimpinan daerah mengenai efektivitas 5 Pilar Pembinaan Jasa Konstruksi, pemantauan {isReady ? stats!.paket.total : "..."} paket pekerjaan DPU, serta pembinaan {isReady ? stats!.bujk.total : "..."} BUJK di 40 Kecamatan se-Kabupaten Bogor.
             </p>
           </div>
         </div>

@@ -2,6 +2,7 @@ import { createClient, isSupabaseConfigured } from "../supabase/client";
 import type { Database } from "../supabase/types";
 import bujkFallback from "@/data/bujk.json";
 import projectsFallback from "@/data/projects.json";
+import { fetchKecelakaanList } from "./kecelakaan-service";
 
 export type BUJKItem = Database["public"]["Tables"]["bujk"]["Row"];
 export type BUJKInsert = Database["public"]["Tables"]["bujk"]["Insert"];
@@ -1338,19 +1339,27 @@ export interface DashboardStats {
     besar: number;
     menengah: number;
     kecil: number;
+    spesialis: number;
   };
   paket: {
     total: number;
     pelaksanaan: number;
+    selesai: number;
     nilaiTotalMiliar: number;
   };
   tkk: {
     total: number;
+    pesertaTerdaftar: number;
     target: number;
     percent: number;
   };
   fatalitas: {
     total: number;
+    totalInsiden: number;
+    lukaBerat: number;
+    lukaRingan: number;
+    nirKorban: number;
+    dalamPemantauan: number;
   };
   recentProjects: Array<{
     id: string;
@@ -1361,6 +1370,7 @@ export interface DashboardStats {
     value: string;
     status: string;
     district: string;
+    tanggalUpdate: string;
   }>;
   pilar: Array<{
     label: string;
@@ -1373,32 +1383,126 @@ export interface DashboardStats {
   source: "supabase" | "fallback";
 }
 
-export async function fetchDashboardStats(): Promise<DashboardStats> {
-  const [bujkRes, paketRes, tkkRes] = await Promise.all([
-    fetchBUJKList(),
+async function fetchBujkDashboardCounts(): Promise<{
+  total: number;
+  besar: number;
+  menengah: number;
+  kecil: number;
+  spesialis: number;
+  source: "supabase" | "fallback";
+}> {
+  let rows: Array<{ kualifikasi: string }> = [];
+  let source: "supabase" | "fallback" = "fallback";
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const res = await fetchAllPaginated<{ kualifikasi: string }>((from, to) =>
+          (client.from("bujk") as any).select("kualifikasi").range(from, to)
+        );
+        if (!res.error && res.data && res.data.length > 0) {
+          rows = res.data;
+          source = "supabase";
+        }
+      }
+    } catch (err) {
+      console.warn("Gagal mengambil ringkasan BUJK dashboard:", err);
+    }
+  }
+
+  if (rows.length === 0) {
+    rows = readOfflineBujkMaster().map((b) => ({ kualifikasi: b.kualifikasi }));
+    source = "fallback";
+  }
+
+  let besar = 0;
+  let menengah = 0;
+  let kecil = 0;
+  let spesialis = 0;
+
+  for (const r of rows) {
+    const q = String(r.kualifikasi || "").toLowerCase();
+    if (q === "besar" || q === "b") besar++;
+    else if (q === "menengah" || q === "m") menengah++;
+    else if (q === "spesialis") spesialis++;
+    else kecil++;
+  }
+
+  return {
+    total: rows.length,
+    besar,
+    menengah,
+    kecil,
+    spesialis,
+    source
+  };
+}
+
+async function fetchPelatihanPesertaCount(): Promise<number> {
+  if (!isSupabaseConfigured()) return 0;
+  try {
+    const client = createClient();
+    if (!client) return 0;
+    const { count, error } = await (client.from("pelatihan_peserta") as any)
+      .select("id", { count: "exact", head: true });
+    if (!error && typeof count === "number") return count;
+  } catch {
+    // Abaikan jika tabel belum tersedia
+  }
+  return 0;
+}
+
+export async function fetchDashboardStats(selectedYear?: string): Promise<DashboardStats> {
+  const [bujkCounts, paketRes, tkkRes, pesertaCount, kecelakaanRes] = await Promise.all([
+    fetchBujkDashboardCounts(),
     fetchPaketList(),
-    fetchTKKList()
+    fetchTKKList(),
+    fetchPelatihanPesertaCount(),
+    fetchKecelakaanList()
   ]);
 
-  const bujkList = bujkRes.data;
-  const paketList = paketRes.data;
-  const tkkList = tkkRes.data;
+  const filterByYear = Boolean(selectedYear && selectedYear !== "Semua");
+  const targetYearNum = filterByYear ? Number(selectedYear) : null;
 
-  const besar = bujkList.filter(b => b.kualifikasi === "Besar").length;
-  const menengah = bujkList.filter(b => b.kualifikasi === "Menengah").length;
-  const kecil = bujkList.filter(b => b.kualifikasi === "Kecil").length;
+  const filteredPaket = targetYearNum
+    ? paketRes.data.filter((p) => Number(p.tahun_anggaran) === targetYearNum)
+    : paketRes.data;
 
-  const pelaksanaan = paketList.filter(p => p.status_pekerjaan === "Pelaksanaan").length;
-  const totalNilai = paketList.reduce((acc, p) => acc + (Number(p.nilai_kontrak) || 0), 0);
+  const sortedPaket = [...filteredPaket].sort((a, b) => {
+    const timeA = new Date(a.updated_at || a.tanggal_mulai || 0).getTime();
+    const timeB = new Date(b.updated_at || b.tanggal_mulai || 0).getTime();
+    return timeB - timeA;
+  });
+
+  const pelaksanaan = filteredPaket.filter((p) => p.status_pekerjaan === "Pelaksanaan").length;
+  const selesai = filteredPaket.filter((p) => p.status_pekerjaan === "Selesai").length;
+  const totalNilai = filteredPaket.reduce((acc, p) => acc + (Number(p.nilai_kontrak) || 0), 0);
   const nilaiTotalMiliar = Math.round((totalNilai / 1_000_000_000) * 10) / 10;
 
-  const tkkCount = tkkList.length > 0 ? tkkList.length : 5;
+  const tkkCount = tkkRes.data.length;
   const targetTkk = 50;
   const tkkPercent = Math.min(100, Math.round((tkkCount / targetTkk) * 100));
 
-  const recent = paketList.slice(0, 5).map(p => {
+  const filteredKecelakaan = filterByYear && selectedYear
+    ? kecelakaanRes.data.filter((k) => String(k.tanggal || "").startsWith(selectedYear))
+    : kecelakaanRes.data;
+
+  const fatalitasCount = filteredKecelakaan.filter(
+    (k) => String(k.kategori_kerugian || "").toLowerCase().includes("fatal")
+  ).length;
+  const lukaBerat = filteredKecelakaan.filter((k) => k.kategori_kerugian === "Luka Berat").length;
+  const lukaRingan = filteredKecelakaan.filter((k) => k.kategori_kerugian === "Luka Ringan").length;
+  const nirKorban = filteredKecelakaan.filter((k) => String(k.kategori_kerugian || "").includes("Nir-Korban")).length;
+  const dalamPemantauan = filteredKecelakaan.filter(
+    (k) => k.status === "Dalam Pemantauan" || k.status === "Dalam Investigasi"
+  ).length;
+
+  const recent = sortedPaket.slice(0, 6).map((p) => {
     const prog = Number(p.progres_fisik) || 0;
     const valM = (Number(p.nilai_kontrak) || 0) / 1_000_000_000;
+    const rawDate = p.updated_at || p.tanggal_mulai || "";
+    const tanggalUpdate = rawDate ? String(rawDate).slice(0, 10) : "-";
     return {
       id: p.id,
       name: p.nama_paket,
@@ -1407,7 +1511,8 @@ export async function fetchDashboardStats(): Promise<DashboardStats> {
       plan: Math.min(100, Math.round(prog * 0.95)),
       value: valM >= 1 ? `Rp ${valM.toFixed(2)} M` : `Rp ${(valM * 1000).toFixed(0)} Jt`,
       status: prog >= 80 ? "Ahead" : prog >= 50 ? "On Track" : "Behind",
-      district: p.kecamatan || "Cibinong"
+      district: p.kecamatan || "Cibinong",
+      tanggalUpdate
     };
   });
 
@@ -1423,27 +1528,35 @@ export async function fetchDashboardStats(): Promise<DashboardStats> {
 
   return {
     bujk: {
-      total: bujkList.length,
-      besar,
-      menengah,
-      kecil
+      total: bujkCounts.total,
+      besar: bujkCounts.besar,
+      menengah: bujkCounts.menengah,
+      kecil: bujkCounts.kecil,
+      spesialis: bujkCounts.spesialis
     },
     paket: {
-      total: paketList.length,
+      total: filteredPaket.length,
       pelaksanaan,
+      selesai,
       nilaiTotalMiliar
     },
     tkk: {
       total: tkkCount,
+      pesertaTerdaftar: pesertaCount,
       target: targetTkk,
       percent: tkkPercent
     },
     fatalitas: {
-      total: 0
+      total: fatalitasCount,
+      totalInsiden: filteredKecelakaan.length,
+      lukaBerat,
+      lukaRingan,
+      nirKorban,
+      dalamPemantauan
     },
     recentProjects: recent,
     pilar,
     overallScore,
-    source: bujkRes.status.source === "supabase" ? "supabase" : "fallback"
+    source: bujkCounts.source
   };
 }

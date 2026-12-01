@@ -98,4 +98,40 @@ test.describe('Suite 08: Cross-Page Consistency, State Persistence & Session Res
     expect(superAdminPage.url()).not.toContain('/login');
   });
 
+  test('8.5 Dashboard live metrics, no dummy flash on load, Spesialis count, year filter & K3 live data', async ({ superAdminPage }) => {
+    // Intercept Supabase REST slightly to verify loading state does not flash hardcoded "11" BUJK
+    let sawHardcodedEleven = false;
+    await superAdminPage.route('**/rest/v1/bujk*', async (route) => {
+      await new Promise((r) => setTimeout(r, 250));
+      await route.continue();
+    });
+
+    await superAdminPage.goto('/dashboard');
+    const bujkCard = superAdminPage.getByText('Total BUJK Terdaftar', { exact: true }).locator('xpath=../../..');
+    await expect(bujkCard).toBeVisible();
+
+    const initialCardText = await bujkCard.innerText();
+    if (initialCardText.includes('4 Besar')) {
+      sawHardcodedEleven = true;
+    }
+    expect(sawHardcodedEleven).toBe(false);
+
+    // Setelah load selesai, card BUJK harus menampilkan data live termasuk kategori Spesialis
+    await expect(bujkCard).toContainText('PostgreSQL (Live)', { timeout: 20000 });
+    await expect(bujkCard).toContainText('Spesialis');
+    await expect(bujkCard).toContainText('1359');
+
+    // Card K3 harus membaca live kecelakaan_kerja (bukan teks statis 100% Aman bila ada insiden)
+    const k3Card = superAdminPage.getByText('Tingkat Keselamatan Kerja (K3)', { exact: true }).locator('xpath=../../..');
+    await expect(k3Card).toBeVisible();
+    await expect(k3Card).toContainText('Insiden');
+
+    // Ganti Tahun Anggaran dari 2026 -> 2025: Card Paket & Tabel Paket Terkini harus ikut berubah
+    const yearSelect = superAdminPage.locator('select').first();
+    await expect(yearSelect).toBeVisible();
+    await yearSelect.selectOption('2025');
+
+    await expect(superAdminPage.getByText('Paket Pekerjaan TA 2025')).toBeVisible({ timeout: 10000 });
+  });
+
 });

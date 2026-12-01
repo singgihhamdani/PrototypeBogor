@@ -46,42 +46,54 @@ export default function DashboardPage() {
   // State Modal Backup & Restore
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
 
+  const [refreshTick, setRefreshTick] = useState(0);
+
   // Ambil data SIPJAKI sesuai tahun yang dipilih
   const currentSipjakiData = useMemo(() => {
     return getSipjakiDataByYear(selectedYear);
   }, [selectedYear]);
 
   const loadData = () => {
-    fetchDashboardStats().then((res) => {
-      setStats(res);
-      setLoading(false);
-    });
+    setRefreshTick((t) => t + 1);
   };
 
   useEffect(() => {
-    loadData();
+    let active = true;
+    fetchDashboardStats(selectedYear).then((res) => {
+      if (!active) return;
+      setStats(res);
+      setLoading(false);
+    });
 
     // Supabase Realtime subscription
     const client = createClient();
     if (client) {
       const channel = client
-        .channel("realtime-dashboard-stats")
+        .channel(`realtime-dashboard-stats-${selectedYear}`)
         .on("postgres_changes", { event: "*", schema: "public", table: "bujk" }, () => {
-          loadData();
+          fetchDashboardStats(selectedYear).then((res) => active && setStats(res));
         })
         .on("postgres_changes", { event: "*", schema: "public", table: "paket_pekerjaan" }, () => {
-          loadData();
+          fetchDashboardStats(selectedYear).then((res) => active && setStats(res));
         })
         .on("postgres_changes", { event: "*", schema: "public", table: "tkk" }, () => {
-          loadData();
+          fetchDashboardStats(selectedYear).then((res) => active && setStats(res));
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "kecelakaan_kerja" }, () => {
+          fetchDashboardStats(selectedYear).then((res) => active && setStats(res));
         })
         .subscribe();
 
       return () => {
+        active = false;
         client.removeChannel(channel);
       };
     }
-  }, []);
+
+    return () => {
+      active = false;
+    };
+  }, [selectedYear, refreshTick]);
 
   // 1. Tampilan Khusus Eksekutif
   if (user?.role === "EKSEKUTIF") {
@@ -182,123 +194,78 @@ export default function DashboardPage() {
     );
   }
 
-  // 4. Summary Metric Cards (Nama Baru: Pelatihan dan Sertifikasi)
+  // 4. Summary Metric Cards (Tanpa angka dummy hardcoded saat loading)
+  const isReady = !loading && Boolean(stats);
+  const k3BadgeText = !isReady
+    ? "Memuat..."
+    : stats!.fatalitas.total > 0
+      ? `${stats!.fatalitas.total} Fatalitas`
+      : stats!.fatalitas.totalInsiden > 0
+        ? `0 Fatal · ${stats!.fatalitas.totalInsiden} Insiden`
+        : "100% Aman";
+
+  const k3HasAlert = isReady && (stats!.fatalitas.total > 0 || stats!.fatalitas.lukaBerat > 0);
+  const k3SubText = !isReady
+    ? `Mengambil data pengawasan K3 TA ${selectedYear}...`
+    : stats!.fatalitas.totalInsiden === 0
+      ? `Zero Incident tercatat pada TA ${selectedYear}`
+      : `${stats!.fatalitas.lukaBerat} Luka Berat · ${stats!.fatalitas.lukaRingan} Luka Ringan · ${stats!.fatalitas.nirKorban} Near Miss (${stats!.fatalitas.dalamPemantauan} dipantau)`;
+
   const summaryCards = [
     { 
       label: "Total BUJK Terdaftar", 
-      value: stats ? String(stats.bujk.total) : "11", 
-      sub: stats ? `${stats.bujk.besar} Besar · ${stats.bujk.menengah} Menengah · ${stats.bujk.kecil} Kecil` : "4 Besar · 2 Menengah · 5 Kecil", 
-      badge: stats?.source === "supabase" ? "PostgreSQL (Live)" : "Data Lokal",
-      badgeBg: "#ECFDF5",
-      badgeColor: "#059669",
+      value: isReady ? String(stats!.bujk.total) : "...", 
+      sub: isReady
+        ? `${stats!.bujk.besar} Besar · ${stats!.bujk.menengah} Menengah · ${stats!.bujk.kecil} Kecil · ${stats!.bujk.spesialis} Spesialis`
+        : "Menghubungkan ke basis data...", 
+      badge: !isReady ? "Memuat..." : stats!.source === "supabase" ? "PostgreSQL (Live)" : "Data Lokal",
+      badgeBg: !isReady ? "#F1F5F9" : "#ECFDF5",
+      badgeColor: !isReady ? "#64748B" : "#059669",
       icon: Building2, 
       iconBg: "#EBF2FA",
       iconColor: "#0F2E5C"
     },
     { 
       label: `Paket Pekerjaan TA ${selectedYear}`, 
-      value: stats ? String(stats.paket.total) : "10", 
-      sub: stats ? `Akumulasi Nilai: Rp ${stats.paket.nilaiTotalMiliar} Miliar` : "Akumulasi Nilai: Rp 41.7 Miliar", 
-      badge: stats ? `${stats.paket.pelaksanaan} Pelaksanaan` : "7 Pelaksanaan",
-      badgeBg: "#EFF6FF",
-      badgeColor: "#2563EB",
+      value: isReady ? String(stats!.paket.total) : "...", 
+      sub: isReady ? `Akumulasi Nilai: Rp ${stats!.paket.nilaiTotalMiliar} Miliar` : `Mengambil data paket TA ${selectedYear}...`, 
+      badge: isReady ? `${stats!.paket.pelaksanaan} Pelaksanaan` : "Memuat...",
+      badgeBg: !isReady ? "#F1F5F9" : "#EFF6FF",
+      badgeColor: !isReady ? "#64748B" : "#2563EB",
       icon: Package, 
       iconBg: "#EFF6FF",
       iconColor: "#2563EB"
     },
     { 
       label: "Pelatihan dan Sertifikasi TKK", 
-      value: stats ? String(stats.tkk.total) : "5", 
-      sub: stats ? `Target Awal: ${stats.tkk.target} Tenaga Kerja` : "Target Awal: 50 Tenaga Kerja", 
-      badge: stats ? `${stats.tkk.percent}% Target` : "10% Target",
-      badgeBg: "#FFFBEB",
-      badgeColor: "#B45309",
+      value: isReady ? String(stats!.tkk.total) : "...", 
+      sub: isReady
+        ? (stats!.tkk.pesertaTerdaftar > 0
+            ? `Target Awal: ${stats!.tkk.target} TKK · ${stats!.tkk.pesertaTerdaftar} Peserta Pelatihan`
+            : `Target Awal: ${stats!.tkk.target} Tenaga Kerja`)
+        : "Mengambil data sertifikasi TKK...", 
+      badge: isReady ? `${stats!.tkk.percent}% Target` : "Memuat...",
+      badgeBg: !isReady ? "#F1F5F9" : "#FFFBEB",
+      badgeColor: !isReady ? "#64748B" : "#B45309",
       icon: GraduationCap, 
       iconBg: "#FFFBEB",
       iconColor: "#B45309"
     },
     { 
       label: "Tingkat Keselamatan Kerja (K3)", 
-      value: "0", 
-      sub: "Zero Fatal Accident di 40 Kecamatan", 
-      badge: "100% Aman",
-      badgeBg: "#ECFDF5",
-      badgeColor: "#059669",
+      value: isReady ? String(stats!.fatalitas.total) : "...", 
+      sub: k3SubText, 
+      badge: k3BadgeText,
+      badgeBg: !isReady ? "#F1F5F9" : k3HasAlert ? "#FEF3C7" : "#ECFDF5",
+      badgeColor: !isReady ? "#64748B" : k3HasAlert ? "#B45309" : "#059669",
       icon: ShieldCheck, 
-      iconBg: "#ECFDF5",
-      iconColor: "#059669"
+      iconBg: k3HasAlert ? "#FEF3C7" : "#ECFDF5",
+      iconColor: k3HasAlert ? "#B45309" : "#059669"
     },
   ];
 
-  // Data Paket Pekerjaan Terkini (Default Terurut DESC berdasarkan tanggal/update terbaru)
-  const recentProjects = [
-    { 
-      id: "P009", 
-      name: "Peningkatan Jalan Poros Bojonggede - Kemang (Jl. Bomang Sta 0+000 s/d Sta 2+500)", 
-      contractor: "PT. Samudra Beton Persada", 
-      progress: 74.5, 
-      plan: 70, 
-      value: "Rp 14,85 M", 
-      status: "Ahead", 
-      district: "Kemang",
-      tanggalUpdate: "2026-11-16"
-    },
-    { 
-      id: "P001", 
-      name: "Rekonstruksi Jalan Raya Cibinong - Citeureup Sta 0+000 s/d 4+200", 
-      contractor: "PT Bangun Jaya Konstruksi", 
-      progress: 68, 
-      plan: 60, 
-      value: "Rp 8,50 M", 
-      status: "Ahead", 
-      district: "Cibinong",
-      tanggalUpdate: "2026-10-24"
-    },
-    { 
-      id: "P002", 
-      name: "Pembangunan Gedung PAUD Terpadu & Prasarana Kec. Gunung Putri", 
-      contractor: "CV Karya Mandiri Utama", 
-      progress: 82, 
-      plan: 80, 
-      value: "Rp 3,20 M", 
-      status: "Ahead", 
-      district: "Gunung Putri",
-      tanggalUpdate: "2026-09-18"
-    },
-    { 
-      id: "P003", 
-      name: "Peningkatan Jalan Lingkungan & Drainase Desa Sukamahi", 
-      contractor: "PT Mitra Pembangunan Nusantara", 
-      progress: 90, 
-      plan: 90, 
-      value: "Rp 1,85 M", 
-      status: "On Track", 
-      district: "Cileungsi",
-      tanggalUpdate: "2026-08-15"
-    },
-    { 
-      id: "P005", 
-      name: "Rehabilitasi Jembatan Sungai Cikeas Bentang 24 Meter", 
-      contractor: "PT Infrastruktur Bogor Raya", 
-      progress: 58, 
-      plan: 60, 
-      value: "Rp 12,50 M", 
-      status: "On Track", 
-      district: "Ciawi",
-      tanggalUpdate: "2026-07-20"
-    },
-    { 
-      id: "P004", 
-      name: "Pembangunan Drainase Primer & Saluran Pengelak Kec. Parung", 
-      contractor: "CV Teknik Sejahtera", 
-      progress: 45, 
-      plan: 60, 
-      value: "Rp 950 Jt", 
-      status: "Behind", 
-      district: "Parung",
-      tanggalUpdate: "2026-06-10"
-    }
-  ];
+  // Data Paket Pekerjaan Terkini langsung dari PostgreSQL (sesuai TA terpilih)
+  const recentProjects = stats?.recentProjects || [];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "28px" }}>
@@ -340,9 +307,9 @@ export default function DashboardPage() {
                 <span>Sesi: {user?.roleLabel || "Super Admin"}</span>
               </div>
 
-              <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", borderRadius: "9999px", backgroundColor: stats?.source === "supabase" ? "rgba(16, 185, 129, 0.2)" : "rgba(245, 158, 11, 0.2)", padding: "6px 12px", fontSize: "11px", fontWeight: 800, color: stats?.source === "supabase" ? "#A7F3D0" : "#FDE68A", border: `1px solid ${stats?.source === "supabase" ? "rgba(16, 185, 129, 0.4)" : "rgba(245, 158, 11, 0.4)"}` }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", borderRadius: "9999px", backgroundColor: !isReady ? "rgba(255,255,255,0.12)" : stats?.source === "supabase" ? "rgba(16, 185, 129, 0.2)" : "rgba(245, 158, 11, 0.2)", padding: "6px 12px", fontSize: "11px", fontWeight: 800, color: !isReady ? "#E2E8F0" : stats?.source === "supabase" ? "#A7F3D0" : "#FDE68A", border: `1px solid ${!isReady ? "rgba(255,255,255,0.2)" : stats?.source === "supabase" ? "rgba(16, 185, 129, 0.4)" : "rgba(245, 158, 11, 0.4)"}` }}>
                 <DbIcon style={{ width: "12px", height: "12px" }} />
-                <span>{stats?.source === "supabase" ? "PostgreSQL (Live)" : "Cache Lokal"}</span>
+                <span>{!isReady ? "Memuat DB..." : stats?.source === "supabase" ? "PostgreSQL (Live)" : "Cache Lokal"}</span>
               </div>
             </div>
 
@@ -813,7 +780,19 @@ export default function DashboardPage() {
               </tr>
             </thead>
             <tbody>
-              {recentProjects.map((p) => {
+              {!isReady ? (
+                <tr>
+                  <td colSpan={7} style={{ padding: "28px", textAlign: "center", color: "#64748B", fontWeight: 600 }}>
+                    Memuat daftar paket pekerjaan terkini TA {selectedYear}...
+                  </td>
+                </tr>
+              ) : recentProjects.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ padding: "28px", textAlign: "center", color: "#94A3B8", fontWeight: 600 }}>
+                    Belum ada paket pekerjaan tercatat untuk TA {selectedYear}.
+                  </td>
+                </tr>
+              ) : recentProjects.map((p) => {
                 const deviasi = p.progress - p.plan;
                 return (
                   <tr 
