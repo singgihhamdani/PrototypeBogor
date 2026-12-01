@@ -3,13 +3,21 @@ import React, { useState, useRef } from "react";
 import { 
   FileSpreadsheet, UploadCloud, Download, CheckCircle2, 
   AlertCircle, X, ArrowRight, Table, Sparkles, FileText, Check,
-  AlertTriangle, Filter, Info, ShieldAlert
+  AlertTriangle, Filter, Info, ShieldAlert, Loader2, ChevronLeft, ChevronRight
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import ModalForm from "./modal-form";
 import { SipjakiTemplate } from "@/lib/sipjaki-templates";
 import { downloadExcelTemplate, triggerBrowserDownload } from "@/lib/export-utils";
 import { validateImportBatch, BatchValidationSummary, RowValidation, ExistingRecordInfo } from "@/lib/import-validators";
+import {
+  detectBujkOssFormat,
+  mapOssBujkMatrixToRows,
+  validateOssBujkBatch,
+  OSS_BUJK_PREVIEW_COLUMNS,
+  BujkDedupSummary,
+  parseExcelDateToISO
+} from "@/lib/bujk-import-parser";
 
 export interface BatchColumnDef {
   key: string;
@@ -27,7 +35,7 @@ export interface BatchImportModalProps<T> {
   expectedColumns?: BatchColumnDef[];
   sampleRows?: Record<string, any>[];
   template?: SipjakiTemplate;
-  onCommit: (parsedData: T[]) => void;
+  onCommit: (parsedData: T[]) => void | Promise<void>;
   hasDocumentFields?: boolean;
   existingRecords?: Map<string, ExistingRecordInfo>;
 }
@@ -187,11 +195,16 @@ export default function BatchImportModal<T extends Record<string, any>>({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewData, setPreviewData] = useState<T[]>([]);
   const [validationResult, setValidationResult] = useState<BatchValidationSummary | null>(null);
+  const [isOssBujkMode, setIsOssBujkMode] = useState(false);
+  const [dedupSummary, setDedupSummary] = useState<BujkDedupSummary | null>(null);
+  const [previewPage, setPreviewPage] = useState(1);
+  const [isCommitting, setIsCommitting] = useState(false);
   const [filterMode, setFilterMode] = useState<"all" | "invalid_only">("all");
   const [dragOver, setDragOver] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<"upload" | "preview">("upload");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const PREVIEW_PAGE_SIZE = 50;
 
   // Unduh Template Excel / CSV
   const handleDownloadTemplate = (format: "csv" | "xlsx" = "xlsx") => {
@@ -220,15 +233,28 @@ export default function BatchImportModal<T extends Record<string, any>>({
     triggerBrowserDownload(blob, finalName);
   };
 
-  const processParsedRows = (rawRows: Record<string, any>[]) => {
+  const processParsedRows = (rawRows: Record<string, any>[], ossDetected: boolean = false) => {
     if (rawRows.length === 0) {
       setParseError("Tidak ada baris data yang ditemukan dalam berkas.");
       return;
     }
 
-    const summary = validateImportBatch(rawRows, template, existingRecords);
-    setValidationResult(summary);
-    setPreviewData(rawRows as T[]);
+    setPreviewPage(1);
+    setFilterMode("all");
+
+    if (ossDetected) {
+      const ossRes = validateOssBujkBatch(rawRows);
+      setIsOssBujkMode(true);
+      setDedupSummary(ossRes.dedupSummary);
+      setValidationResult(ossRes.summary);
+      setPreviewData(rawRows as T[]);
+    } else {
+      setIsOssBujkMode(false);
+      setDedupSummary(null);
+      const summary = validateImportBatch(rawRows, template, existingRecords);
+      setValidationResult(summary);
+      setPreviewData(rawRows as T[]);
+    }
 
     setParseError(null);
     setActiveStep("preview");
@@ -248,7 +274,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
       const delimiter = firstLine.includes(";") ? ";" : ",";
       const headers = firstLine.split(delimiter).map((h) => h.replace(/(^"|"$)/g, "").trim());
 
-      const result: Record<string, any>[] = [];
+      const aoaRows: string[][] = [];
       for (let i = 1; i < lines.length; i++) {
         const rawLine = lines[i];
         if (!rawLine.trim()) continue;
@@ -260,21 +286,30 @@ export default function BatchImportModal<T extends Record<string, any>>({
           const val = match[1] ? match[1].replace(/""/g, '"') : match[2] || "";
           rowValues.push(val.trim());
         }
+        aoaRows.push(rowValues);
+      }
 
+      if (template?.id === "bujk" && detectBujkOssFormat(headers)) {
+        const ossRows = mapOssBujkMatrixToRows(headers, aoaRows);
+        processParsedRows(ossRows, true);
+        return;
+      }
+
+      const result: Record<string, any>[] = aoaRows.map((rowValues) => {
         const rowObj: any = {};
         actualExpectedColumns.forEach((col, idx) => {
           const matchedHeaderIdx = resolveHeaderIndex(headers, col, template);
           const valueIndex = matchedHeaderIdx !== -1 ? matchedHeaderIdx : idx;
-          rowObj[col.key] = rowValues[valueIndex] !== undefined && rowValues[valueIndex] !== "" 
-            ? rowValues[valueIndex] 
+          rowObj[col.key] = rowValues[valueIndex] !== undefined && rowValues[valueIndex] !== ""
+            ? rowValues[valueIndex]
             : col.example || "";
         });
 
         applySmartRowFallbacks(rowObj);
-        result.push(rowObj);
-      }
+        return rowObj;
+      });
 
-      processParsedRows(result);
+      processParsedRows(result, false);
     } catch {
       setParseError("Gagal membaca berkas CSV. Pastikan format tabel sesuai dengan template.");
     }
@@ -290,7 +325,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
           const workbook = XLSX.read(data, { type: "array" });
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
-          const jsonAoa = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
+          const jsonAoa = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: "" }) as any[][];
 
           if (jsonAoa.length < 2) {
             setParseError("Berkas Excel kosong atau tidak memiliki baris data setelah header.");
@@ -298,7 +333,20 @@ export default function BatchImportModal<T extends Record<string, any>>({
           }
 
           const rawHeaders = (jsonAoa[0] || []).map((h: any) => String(h || "").trim());
+
+          // Deteksi otomatis Excel OSS-RBA 17-kolom untuk modul BUJK
+          if (template?.id === "bujk" && detectBujkOssFormat(rawHeaders)) {
+            const ossRows = mapOssBujkMatrixToRows(rawHeaders, jsonAoa.slice(1));
+            processParsedRows(ossRows, true);
+            return;
+          }
+
           const rows: Record<string, any>[] = [];
+          const dateColumnKeys = new Set([
+            "startDate", "endDate", "date", "tanggalAudit", "batasWaktu",
+            "sbuExpiry", "tanggal_mulai", "tanggal_selesai",
+            "tanggal_ditetapkan", "tanggal_masa_berlaku"
+          ]);
 
           for (let i = 1; i < jsonAoa.length; i++) {
             const rowValues = jsonAoa[i];
@@ -312,6 +360,9 @@ export default function BatchImportModal<T extends Record<string, any>>({
               const valIdx = matchedHeaderIdx !== -1 ? matchedHeaderIdx : idx;
               let val = rowValues[valIdx];
               if (val === undefined || val === null) val = "";
+              if (dateColumnKeys.has(col.key) && typeof val === "number" && val > 1000) {
+                val = parseExcelDateToISO(val) || val;
+              }
               rowObj[col.key] = val;
             });
 
@@ -319,7 +370,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
             rows.push(rowObj);
           }
 
-          processParsedRows(rows);
+          processParsedRows(rows, false);
         } catch {
           setParseError("Gagal mengurai lembar kerja Excel. Pastikan berkas tidak rusak atau terenkripsi.");
         }
@@ -366,7 +417,8 @@ export default function BatchImportModal<T extends Record<string, any>>({
   };
 
   // Commit valid data or all
-  const handleCommitData = (onlyValid: boolean = false) => {
+  const handleCommitData = async (onlyValid: boolean = false) => {
+    if (isCommitting) return;
     if (previewData.length === 0) {
       alert("Tidak ada data yang dapat disimpan!");
       return;
@@ -380,38 +432,54 @@ export default function BatchImportModal<T extends Record<string, any>>({
       }));
     };
 
+    let rowsToCommit: T[] | null = null;
+
     if (validationResult && onlyValid) {
       if (validationResult.validRows.length === 0) {
         alert("Tidak ada baris yang valid untuk disimpan! Harap perbaiki kesalahan terlebih dahulu.");
         return;
       }
-      onCommit(prepareRows(validationResult.validRows) as T[]);
+      rowsToCommit = prepareRows(validationResult.validRows) as T[];
     } else if (validationResult && validationResult.errorCount > 0) {
       // Prompt user confirmation if committing with errors
       const confirmCommit = window.confirm(
         `Terdapat ${validationResult.errorCount} baris yang memiliki kesalahan validasi. Apakah Anda hanya ingin menyimpan ${validationResult.validCount} baris yang VALID?`
       );
       if (confirmCommit) {
-        onCommit(prepareRows(validationResult.validRows) as T[]);
+        rowsToCommit = prepareRows(validationResult.validRows) as T[];
       } else {
         return;
       }
     } else {
-      onCommit(prepareRows(previewData) as T[]);
+      rowsToCommit = prepareRows(previewData) as T[];
     }
 
-    handleReset();
-    onClose();
+    if (!rowsToCommit) return;
+
+    setIsCommitting(true);
+    try {
+      await Promise.resolve(onCommit(rowsToCommit));
+      handleReset();
+      onClose();
+    } finally {
+      setIsCommitting(false);
+    }
   };
 
   const handleReset = () => {
     setSelectedFile(null);
     setPreviewData([]);
     setValidationResult(null);
+    setIsOssBujkMode(false);
+    setDedupSummary(null);
+    setPreviewPage(1);
+    setIsCommitting(false);
     setParseError(null);
     setFilterMode("all");
     setActiveStep("upload");
   };
+
+  const activeDisplayColumns = isOssBujkMode ? OSS_BUJK_PREVIEW_COLUMNS : actualExpectedColumns;
 
   // Get displayed rows according to filter
   const displayedRows = React.useMemo(() => {
@@ -430,6 +498,12 @@ export default function BatchImportModal<T extends Record<string, any>>({
       }))
       .filter((item) => item.validation && !item.validation.isValid);
   }, [previewData, validationResult, filterMode]);
+
+  const totalPreviewPages = Math.max(1, Math.ceil(displayedRows.length / PREVIEW_PAGE_SIZE));
+  const paginatedPreviewRows = React.useMemo(() => {
+    const start = (previewPage - 1) * PREVIEW_PAGE_SIZE;
+    return displayedRows.slice(start, start + PREVIEW_PAGE_SIZE);
+  }, [displayedRows, previewPage]);
 
   return (
     <ModalForm
@@ -693,7 +767,10 @@ export default function BatchImportModal<T extends Record<string, any>>({
                       <div style={{ display: "inline-flex", borderRadius: "8px", border: "1px solid #CBD5E1", overflow: "hidden", marginLeft: "6px" }}>
                         <button
                           type="button"
-                          onClick={() => setFilterMode("all")}
+                          onClick={() => {
+                            setFilterMode("all");
+                            setPreviewPage(1);
+                          }}
                           style={{
                             padding: "4px 10px",
                             fontSize: "11px",
@@ -708,7 +785,10 @@ export default function BatchImportModal<T extends Record<string, any>>({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setFilterMode("invalid_only")}
+                          onClick={() => {
+                            setFilterMode("invalid_only");
+                            setPreviewPage(1);
+                          }}
                           style={{
                             padding: "4px 10px",
                             fontSize: "11px",
@@ -775,6 +855,40 @@ export default function BatchImportModal<T extends Record<string, any>>({
               </div>
             )}
 
+            {/* OSS-RBA Master-Detail Deduplication Banner */}
+            {isOssBujkMode && dedupSummary && (
+              <div
+                data-testid="bujk-oss-dedup-summary"
+                style={{
+                  backgroundColor: "#EEF2FF",
+                  border: "1px solid #C7D2FE",
+                  borderRadius: "12px",
+                  padding: "12px 16px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                  color: "#1E1B4B",
+                  fontSize: "12px"
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 800 }}>
+                  <Sparkles style={{ width: "16px", height: "16px", color: "#4338CA" }} />
+                  <span>Pemisahan Otomatis Master Perusahaan (NIB) & Rincian KBLI/SBU Aktif</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", fontSize: "11px", fontWeight: 700 }}>
+                  <span style={{ backgroundColor: "#FFFFFF", border: "1px solid #C7D2FE", padding: "4px 10px", borderRadius: "8px", color: "#0F2E5C" }}>
+                    🏢 {dedupSummary.uniqueCompanies} Perusahaan Unik (NIB)
+                  </span>
+                  <span style={{ backgroundColor: "#ECFDF5", border: "1px solid #A7F3D0", padding: "4px 10px", borderRadius: "8px", color: "#065F46" }}>
+                    📜 {dedupSummary.uniqueSbuRows} Rincian KBLI & SBU Unik
+                  </span>
+                  <span style={{ backgroundColor: "#FFFBEB", border: "1px solid #FDE68A", padding: "4px 10px", borderRadius: "8px", color: "#92400E" }}>
+                    🧹 {dedupSummary.duplicateSbuSkipped} Baris Duplikat Identik Disaring
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Error Notification Banner if any */}
             {validationResult && validationResult.errorCount > 0 && (
               <div style={{ backgroundColor: "#FEF2F2", border: "1px solid #FECACA", borderRadius: "10px", padding: "10px 14px", display: "flex", alignItems: "flex-start", gap: "10px", color: "#991B1B", fontSize: "12px" }}>
@@ -803,7 +917,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
                         📎 DOKUMEN
                       </th>
                     )}
-                    {actualExpectedColumns.map((col) => (
+                    {activeDisplayColumns.map((col) => (
                       <th key={col.key} style={{ padding: "10px 14px", textAlign: "left", color: "#0F2E5C", fontWeight: 800, whiteSpace: "nowrap" }}>
                         {col.label} {col.required && <span style={{ color: "#DC2626" }}>*</span>}
                       </th>
@@ -811,7 +925,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
                   </tr>
                 </thead>
                 <tbody>
-                  {displayedRows.map(({ index, data: row, validation }) => {
+                  {paginatedPreviewRows.map(({ index, data: row, validation }) => {
                     const isRowInvalid = validation && !validation.isValid;
                     const hasRowWarning = validation && validation.hasWarning;
 
@@ -872,7 +986,17 @@ export default function BatchImportModal<T extends Record<string, any>>({
                           )}
                         </td>
                         <td style={{ padding: "10px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
-                          {validation?.diffStatus === "DUPLICATE" ? (
+                          {isOssBujkMode ? (
+                            validation?.diffStatus === "UNCHANGED" ? (
+                              <span style={{ fontSize: "10px", fontWeight: 700, color: "#92400E", backgroundColor: "#FEF3C7", padding: "2px 8px", borderRadius: "9999px" }}>
+                                Duplikat Disaring
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: "10px", fontWeight: 800, color: "#166534", backgroundColor: "#DCFCE7", padding: "2px 8px", borderRadius: "9999px" }}>
+                                + SBU Unik
+                              </span>
+                            )
+                          ) : validation?.diffStatus === "DUPLICATE" ? (
                             <span style={{ fontSize: "10px", fontWeight: 800, color: "#991B1B", backgroundColor: "#FEE2E2", padding: "2px 8px", borderRadius: "9999px" }}>
                               ⚠️ ID Duplikat
                             </span>
@@ -910,7 +1034,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
                             </span>
                           </td>
                         )}
-                        {actualExpectedColumns.map((col) => {
+                        {activeDisplayColumns.map((col) => {
                           const cellError = validation?.errors.find((e) => e.columnKey === col.key);
                           const isCellInvalid = cellError?.severity === "error";
 
@@ -945,13 +1069,52 @@ export default function BatchImportModal<T extends Record<string, any>>({
 
             {/* Bottom Actions Bar */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: "8px", flexWrap: "wrap", gap: "10px" }}>
-              <div style={{ fontSize: "11px", color: "#64748B" }}>
+              <div style={{ fontSize: "11px", color: "#64748B", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
                 {validationResult ? (
                   <span>
-                    Menampilkan <b>{displayedRows.length}</b> dari total <b>{previewData.length}</b> baris.
+                    Menampilkan <b>{paginatedPreviewRows.length}</b> (Hal. {previewPage}/{totalPreviewPages}) dari total <b>{displayedRows.length}</b> baris.
                   </span>
                 ) : (
                   <span>Periksa data sebelum menekan tombol simpan.</span>
+                )}
+
+                {totalPreviewPages > 1 && (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                      disabled={previewPage <= 1}
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: "6px",
+                        border: "1px solid #CBD5E1",
+                        backgroundColor: "#FFFFFF",
+                        color: previewPage <= 1 ? "#CBD5E1" : "#334155",
+                        cursor: previewPage <= 1 ? "not-allowed" : "pointer",
+                        display: "inline-flex",
+                        alignItems: "center"
+                      }}
+                    >
+                      <ChevronLeft style={{ width: "12px", height: "12px" }} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
+                      disabled={previewPage >= totalPreviewPages}
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: "6px",
+                        border: "1px solid #CBD5E1",
+                        backgroundColor: "#FFFFFF",
+                        color: previewPage >= totalPreviewPages ? "#CBD5E1" : "#334155",
+                        cursor: previewPage >= totalPreviewPages ? "not-allowed" : "pointer",
+                        display: "inline-flex",
+                        alignItems: "center"
+                      }}
+                    >
+                      <ChevronRight style={{ width: "12px", height: "12px" }} />
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -959,6 +1122,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
                 <button
                   type="button"
                   onClick={handleReset}
+                  disabled={isCommitting}
                   style={{
                     padding: "9px 16px",
                     borderRadius: "10px",
@@ -967,7 +1131,7 @@ export default function BatchImportModal<T extends Record<string, any>>({
                     border: "1px solid #CBD5E1",
                     fontSize: "12px",
                     fontWeight: 700,
-                    cursor: "pointer"
+                    cursor: isCommitting ? "not-allowed" : "pointer"
                   }}
                 >
                   Batal / Ganti Berkas
@@ -998,54 +1162,61 @@ export default function BatchImportModal<T extends Record<string, any>>({
                   <button
                     type="button"
                     onClick={() => handleCommitData(true)}
-                    disabled={validationResult.validCount === 0}
+                    disabled={validationResult.validCount === 0 || isCommitting}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
                       gap: "6px",
                       padding: "9px 18px",
                       borderRadius: "10px",
-                      backgroundColor: validationResult.validCount > 0 ? "#059669" : "#94A3B8",
+                      backgroundColor: validationResult.validCount > 0 && !isCommitting ? "#059669" : "#94A3B8",
                       color: "#FFFFFF",
                       border: "none",
                       fontSize: "12px",
                       fontWeight: 800,
-                      cursor: validationResult.validCount > 0 ? "pointer" : "not-allowed",
+                      cursor: validationResult.validCount > 0 && !isCommitting ? "pointer" : "not-allowed",
                       boxShadow: "0 2px 6px rgba(5, 150, 105, 0.25)"
                     }}
                   >
-                    <Check style={{ width: "14px", height: "14px" }} />
+                    {isCommitting ? <Loader2 style={{ width: "14px", height: "14px", animation: "spin 1s linear infinite" }} /> : <Check style={{ width: "14px", height: "14px" }} />}
                     <span>
-                      {requiresDocuments
-                        ? `Simpan ${validationResult.validCount} Baris (Dokumen Menyusul)`
-                        : `Simpan ${validationResult.validCount} Baris Valid (Abaikan Error)`}
+                      {isCommitting
+                        ? "Menyimpan..."
+                        : requiresDocuments
+                          ? `Simpan ${validationResult.validCount} Baris (Dokumen Menyusul)`
+                          : `Simpan ${validationResult.validCount} Baris Valid (Abaikan Error)`}
                     </span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => handleCommitData(false)}
+                    disabled={isCommitting}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
                       gap: "6px",
                       padding: "9px 20px",
                       borderRadius: "10px",
-                      backgroundColor: "#0F2E5C",
+                      backgroundColor: isCommitting ? "#64748B" : "#0F2E5C",
                       color: "#FFFFFF",
                       border: "none",
                       borderBottom: "3px solid #FFC000",
                       fontSize: "12px",
                       fontWeight: 800,
-                      cursor: "pointer",
+                      cursor: isCommitting ? "not-allowed" : "pointer",
                       boxShadow: "0 2px 6px rgba(15, 46, 92, 0.25)"
                     }}
                   >
-                    <Check style={{ width: "14px", height: "14px", color: "#FFC000" }} />
+                    {isCommitting ? <Loader2 style={{ width: "14px", height: "14px", color: "#FFC000", animation: "spin 1s linear infinite" }} /> : <Check style={{ width: "14px", height: "14px", color: "#FFC000" }} />}
                     <span>
-                      {requiresDocuments
-                        ? `Simpan ${previewData.length} Data (Dokumen Menyusul)`
-                        : `Simpan ${previewData.length} Data Sekaligus`}
+                      {isCommitting
+                        ? "Menyimpan ke Database..."
+                        : isOssBujkMode && dedupSummary
+                          ? `Simpan ${dedupSummary.uniqueCompanies} BUJK & ${dedupSummary.uniqueSbuRows} Data SBU`
+                          : requiresDocuments
+                            ? `Simpan ${previewData.length} Data (Dokumen Menyusul)`
+                            : `Simpan ${previewData.length} Data Sekaligus`}
                     </span>
                   </button>
                 )}

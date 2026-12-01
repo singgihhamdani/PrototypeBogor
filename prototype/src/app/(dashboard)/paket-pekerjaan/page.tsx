@@ -9,16 +9,19 @@ import {
   Building2, MapPin, HardHat, ShieldCheck, X
 } from "lucide-react";
 import { 
-  StatusBadge, ModalForm 
+  StatusBadge, ModalForm, BulkActionBar, BulkDeleteDialog 
 } from "@/components/common";
 import BatchImportModal, { BatchColumnDef } from "@/components/common/batch-import-modal";
 import { exportToSpreadsheet } from "@/lib/export-utils";
 import { TEMPLATE_PAKET_PEKERJAAN } from "@/lib/sipjaki-templates";
 import { 
-  fetchPaketList, createPaket, updatePaket, deletePaket,
+  fetchPaketList, createPaket, updatePaket, deletePaket, bulkDeletePaket,
   batchInsertPaket, DataSourceStatus, PaketInsert, PaketItem 
 } from "@/lib/services/master-data";
 import { createClient } from "@/lib/supabase/client";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 export interface ProjectItem {
   id: string;
@@ -74,6 +77,8 @@ function formatRupiahShort(value: number): string {
 }
 
 export default function PaketPekerjaanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "project");
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [dataStatus, setDataStatus] = useState<DataSourceStatus>({ 
@@ -95,6 +100,7 @@ export default function PaketPekerjaanPage() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
   const [selectedProject, setSelectedProject] = useState<ProjectItem | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -207,10 +213,19 @@ export default function PaketPekerjaanPage() {
 
   // Pagination Logic
   const totalPages = Math.ceil(filteredProjects.length / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedProjects = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return filteredProjects.slice(start, start + pageSize);
-  }, [filteredProjects, currentPage, pageSize]);
+  }, [filteredProjects, safePage, pageSize]);
+
+  const filteredIds = useMemo(() => filteredProjects.map((p) => p.id), [filteredProjects]);
+  const selection = useTableSelection(filteredIds);
+  const pageIds = useMemo(() => paginatedProjects.map((p) => p.id), [paginatedProjects]);
+  const selectedProjectsList = useMemo(
+    () => filteredProjects.filter((p) => selection.isSelected(p.id)),
+    [filteredProjects, selection]
+  );
 
   // Rekapitulasi Data (Kartu Ringkasan)
   const totalPaketCount = projects.length;
@@ -426,11 +441,52 @@ export default function PaketPekerjaanPage() {
       const res = await deletePaket(selectedProject.id);
       if (res.success) {
         setProjects((prev) => prev.filter((p) => p.id !== selectedProject.id));
+        logDataActivity({
+          action: "delete",
+          module: "Paket Pekerjaan Konstruksi",
+          format: "db",
+          recordCount: 1,
+          user: user?.name || "Admin Dinas",
+          status: "success",
+          details: `Menghapus paket [${selectedProject.id}] ${selectedProject.name}`
+        });
         setShowDeleteDialog(false);
         setSelectedProject(null);
         alert(`Paket pekerjaan "${selectedProject.name}" berhasil dihapus.`);
       } else {
         alert(res.error || "Gagal menghapus paket pekerjaan");
+      }
+    } catch (err: any) {
+      alert("Terjadi kesalahan: " + err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Confirm Hapus Massal Paket
+  const handleBulkDeleteConfirm = async () => {
+    if (selectedProjectsList.length === 0) return;
+    setIsSubmitting(true);
+    try {
+      const ids = selectedProjectsList.map((p) => p.id);
+      const res = await bulkDeletePaket(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setProjects((prev) => prev.filter((p) => !idSet.has(p.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Paket Pekerjaan Konstruksi",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Admin Dinas",
+          status: "success",
+          details: `Hapus massal ${ids.length} paket pekerjaan (${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", ..." : ""})`
+        });
+        selection.clearSelection();
+        setShowBulkDeleteDialog(false);
+        alert(`${ids.length} paket pekerjaan terpilih berhasil dihapus.`);
+      } else {
+        alert(res.error || "Gagal menghapus paket pekerjaan terpilih");
       }
     } catch (err: any) {
       alert("Terjadi kesalahan: " + err.message);
@@ -958,11 +1014,38 @@ export default function PaketPekerjaanPage() {
           </div>
         </div>
 
+        {allowBulkDelete && selection.selectedCount > 0 && (
+          <div style={{ padding: "12px 20px", borderBottom: "1px solid #E2E8F0", backgroundColor: "#F8FAFC" }}>
+            <BulkActionBar
+              selectedCount={selection.selectedCount}
+              onClearSelection={selection.clearSelection}
+              entityLabel="paket pekerjaan"
+              disabled={isSubmitting}
+              onDeleteClick={() => setShowBulkDeleteDialog(true)}
+            />
+          </div>
+        )}
+
         {/* Responsive Horizontal Scroll Container */}
         <div style={{ overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px", minWidth: "2100px" }}>
             <thead>
               <tr style={{ backgroundColor: "#0F2E5C", color: "#FFFFFF" }}>
+                {allowBulkDelete && (
+                  <th style={{ padding: "12px 10px", textAlign: "center", width: "44px", borderRight: "1px solid rgba(255,255,255,0.1)" }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua paket di halaman ini"
+                      title="Pilih Semua di Halaman Ini"
+                      checked={selection.isAllPageSelected(pageIds)}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selection.isSomePageSelected(pageIds);
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#FFC000" }}
+                    />
+                  </th>
+                )}
                 <th style={{ padding: "12px 10px", textAlign: "center", fontSize: "11px", fontWeight: 800, width: "65px", borderRight: "1px solid rgba(255,255,255,0.1)" }}>
                   TAHUN
                 </th>
@@ -1026,7 +1109,7 @@ export default function PaketPekerjaanPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={19} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 20 : 19} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
                       <Loader2 style={{ width: "20px", height: "20px", animation: "spin 1s linear infinite", color: "#0F2E5C" }} />
                       <span>Memuat data paket pekerjaan...</span>
@@ -1035,7 +1118,7 @@ export default function PaketPekerjaanPage() {
                 </tr>
               ) : paginatedProjects.length === 0 ? (
                 <tr>
-                  <td colSpan={19} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 20 : 19} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "8px" }}>
                       <Package style={{ width: "32px", height: "32px", color: "#CBD5E1" }} />
                       <span style={{ fontWeight: 700 }}>Tidak ada data paket pekerjaan yang memenuhi filter</span>
@@ -1052,17 +1135,30 @@ export default function PaketPekerjaanPage() {
               ) : (
                 paginatedProjects.map((row, idx) => {
                   const isEven = idx % 2 === 0;
+                  const isRowSelected = allowBulkDelete && selection.isSelected(row.id);
+                  const rowBg = isRowSelected ? "#EFF6FF" : isEven ? "#FFFFFF" : "#F8FAFC";
                   return (
                     <tr 
                       key={row.id} 
                       style={{ 
-                        backgroundColor: isEven ? "#FFFFFF" : "#F8FAFC",
+                        backgroundColor: rowBg,
                         borderBottom: "1px solid #E2E8F0",
                         transition: "background-color 0.15s ease"
                       }}
-                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "#F1F5F9"}
-                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = isEven ? "#FFFFFF" : "#F8FAFC"}
+                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = isRowSelected ? "#DBEAFE" : "#F1F5F9"}
+                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = rowBg}
                     >
+                      {allowBulkDelete && (
+                        <td style={{ padding: "10px", textAlign: "center", borderRight: "1px solid #E2E8F0" }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih paket ${row.id}`}
+                            checked={isRowSelected}
+                            onChange={(e) => selection.toggleRow(row.id, e.target.checked)}
+                            style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#0F2E5C" }}
+                          />
+                        </td>
+                      )}
                       {/* 1. TAHUN */}
                       <td style={{ padding: "10px", textAlign: "center", fontWeight: 800, color: "#0F2E5C", borderRight: "1px solid #E2E8F0" }}>
                         {row.fiscalYear}
@@ -2090,6 +2186,20 @@ export default function PaketPekerjaanPage() {
           </div>
         </div>
       )}
+
+      {/* 8B. Dialog Konfirmasi Hapus Massal Paket */}
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteDialog}
+        onClose={() => setShowBulkDeleteDialog(false)}
+        onConfirm={handleBulkDeleteConfirm}
+        isLoading={isSubmitting}
+        entityLabel="paket pekerjaan"
+        items={selectedProjectsList.map((p) => ({
+          id: p.id,
+          label: `[${p.id}] ${p.name}`,
+          subLabel: `${p.contractor} • TA ${p.fiscalYear} • ${formatRupiahShort(p.contractValue)}`
+        }))}
+      />
 
       {/* 9. Batch Import Modal (Validator Format SIPJAKI) */}
       <BatchImportModal

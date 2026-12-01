@@ -1,11 +1,11 @@
 "use client";
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
 import { mockRekomendasiRecords, RekomendasiRecord } from "@/data/tertib-mock-data";
 import { 
   StatusBadge, DataTableView, VerificationDialog, 
-  VerificationTargetInfo, ColumnDef 
+  VerificationTargetInfo, ColumnDef, BulkDeleteDialog 
 } from "@/components/common";
 import ModalForm from "@/components/common/modal-form";
 import FileUploader from "@/components/common/file-uploader";
@@ -21,12 +21,16 @@ import {
   fetchRekomendasiList, updateTindakLanjutStatus, 
   DataSourceStatus 
 } from "@/lib/services/pengawasan-service";
+import { logDataActivity } from "@/lib/audit-log";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface RekomendasiViewProps {
   tertibType: TertibType;
 }
 
 export default function RekomendasiView({ tertibType }: RekomendasiViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const [data, setData] = useState<RekomendasiRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -63,6 +67,8 @@ export default function RekomendasiView({ tertibType }: RekomendasiViewProps) {
   const [selectedRecordForDetail, setSelectedRecordForDetail] = useState<RekomendasiRecord | null>(null);
   const [selectedRecordForEdit, setSelectedRecordForEdit] = useState<RekomendasiRecord | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<RekomendasiRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<RekomendasiRecord[]>([]);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Verification Dialog state
   const [selectedRecordForVerify, setSelectedRecordForVerify] = useState<RekomendasiRecord | null>(null);
@@ -249,7 +255,35 @@ export default function RekomendasiView({ tertibType }: RekomendasiViewProps) {
   const handleConfirmDelete = () => {
     if (!recordToDelete) return;
     setData((prev) => prev.filter((r) => r.id !== recordToDelete.id));
+    logDataActivity({
+      action: "delete",
+      module: `Rekomendasi Tindak Lanjut (${config.shortTitle})`,
+      format: "db",
+      recordCount: 1,
+      user: user?.name || "Tim Pengawas Jakon",
+      status: "success",
+      details: `Menghapus surat rekomendasi [${recordToDelete.id}] ${recordToDelete.badanUsahaAtauObjek}`
+    });
     setRecordToDelete(null);
+  };
+
+  // Handle Bulk Delete Rekomendasi
+  const handleConfirmBulkDelete = () => {
+    if (bulkDeleteRows.length === 0) return;
+    const ids = bulkDeleteRows.map((r) => r.id);
+    const idSet = new Set(ids);
+    setData((prev) => prev.filter((r) => !idSet.has(r.id)));
+    logDataActivity({
+      action: "delete",
+      module: `Rekomendasi Tindak Lanjut (${config.shortTitle})`,
+      format: "db",
+      recordCount: ids.length,
+      user: user?.name || "Tim Pengawas Jakon",
+      status: "success",
+      details: `Hapus massal ${ids.length} surat rekomendasi tindak lanjut`
+    });
+    clearBulkSelectionRef.current?.();
+    setBulkDeleteRows([]);
   };
 
   const handleOpenVerify = (record: RekomendasiRecord) => {
@@ -1002,6 +1036,12 @@ export default function RekomendasiView({ tertibType }: RekomendasiViewProps) {
         exportFileName={`Rekomendasi_${tertibType}`}
         sipjakiTemplate={TEMPLATE_REKOMENDASI}
         exportColumns={TEMPLATE_REKOMENDASI.columns}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="rekomendasi"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="EDIT"
         actionsRender={(row) => (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
@@ -1737,6 +1777,19 @@ export default function RekomendasiView({ tertibType }: RekomendasiViewProps) {
         target={targetInfo}
         onConfirm={handleConfirmVerify}
         isLoading={isVerifying}
+      />
+
+      {/* Dialog Konfirmasi Hapus Massal Rekomendasi */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        entityLabel="surat rekomendasi"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.badanUsahaAtauObjek || r.paketPekerjaan || r.id,
+          subLabel: `${r.nomorSurat || r.id} • ${r.jenisPeringatan || r.temuanUtama} • ${r.statusTindakLanjut}`
+        }))}
       />
     </div>
   );

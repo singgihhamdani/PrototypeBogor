@@ -13,11 +13,18 @@ import {
 import { 
   fetchLaporanPelatihanSipjakiList, createLaporanPelatihanSipjaki, 
   updateLaporanPelatihanSipjaki, deleteLaporanPelatihanSipjaki,
+  bulkDeleteLaporanPelatihanSipjaki,
   LaporanPelatihanSipjakiItem, LaporanPelatihanSipjakiInsert,
   DataSourceStatus
 } from "@/lib/services/pelatihan-service";
+import { BulkActionBar, BulkDeleteDialog } from "@/components/common";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 export default function LaporanPelatihanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "training");
   const currentYearStr = "2026";
 
   // Data state
@@ -45,6 +52,7 @@ export default function LaporanPelatihanPage() {
   const [showDocModal, setShowDocModal] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
   const [selectedItem, setSelectedItem] = useState<LaporanPelatihanSipjakiItem | null>(null);
   const [selectedDocType, setSelectedDocType] = useState<"kak" | "ba" | "all">("all");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -191,10 +199,19 @@ export default function LaporanPelatihanPage() {
   // Paginated Data
   const totalEntries = sortedData.length;
   const totalPages = Math.ceil(totalEntries / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedData = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return sortedData.slice(start, start + pageSize);
-  }, [sortedData, currentPage, pageSize]);
+  }, [sortedData, safePage, pageSize]);
+
+  const sortedIds = useMemo(() => sortedData.map((item) => item.id), [sortedData]);
+  const selection = useTableSelection(sortedIds);
+  const pageIds = useMemo(() => paginatedData.map((item) => item.id), [paginatedData]);
+  const selectedItemsList = useMemo(
+    () => sortedData.filter((item) => selection.isSelected(item.id)),
+    [sortedData, selection]
+  );
 
   // Stats Counters (Tahun Berjalan 2026)
   const stats = useMemo(() => {
@@ -380,10 +397,51 @@ export default function LaporanPelatihanPage() {
       const res = await deleteLaporanPelatihanSipjaki(selectedItem.id);
       if (res.success) {
         setLaporanList(prev => prev.filter(item => item.id !== selectedItem.id));
+        logDataActivity({
+          action: "delete",
+          module: "Laporan Pelatihan & Sertifikasi TKK",
+          format: "db",
+          recordCount: 1,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Menghapus laporan pelatihan "${selectedItem.nama_kegiatan}" (ID: ${selectedItem.id})`
+        });
         setShowDeleteModal(false);
         triggerNotice(`Data laporan kegiatan berhasil dihapus.`);
       } else {
         alert("Gagal menghapus data laporan: " + (res.error || "Terjadi kesalahan"));
+      }
+    } catch (err: any) {
+      alert("Kesalahan: " + err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Confirm Bulk Delete Laporan
+  const handleConfirmBulkDelete = async () => {
+    if (selectedItemsList.length === 0) return;
+    setIsSubmitting(true);
+    try {
+      const ids = selectedItemsList.map((item) => item.id);
+      const res = await bulkDeleteLaporanPelatihanSipjaki(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setLaporanList(prev => prev.filter(item => !idSet.has(item.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Laporan Pelatihan & Sertifikasi TKK",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Hapus massal ${ids.length} laporan kegiatan pelatihan`
+        });
+        selection.clearSelection();
+        setShowBulkDeleteModal(false);
+        triggerNotice(`${ids.length} laporan kegiatan terpilih berhasil dihapus.`);
+      } else {
+        alert("Gagal menghapus laporan terpilih: " + (res.error || "Terjadi kesalahan"));
       }
     } catch (err: any) {
       alert("Kesalahan: " + err.message);
@@ -600,10 +658,36 @@ export default function LaporanPelatihanPage() {
 
       {/* 4. Tabel Laporan Pelatihan (Light Surface Style Sesuai Acuan Baku SIPJAKI PUPR) */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {allowBulkDelete && selection.selectedCount > 0 && (
+          <div className="p-3 px-4 border-b border-slate-200 bg-slate-50/70">
+            <BulkActionBar
+              selectedCount={selection.selectedCount}
+              onClearSelection={selection.clearSelection}
+              entityLabel="laporan pelatihan"
+              disabled={isSubmitting}
+              onDeleteClick={() => setShowBulkDeleteModal(true)}
+            />
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
               <tr className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase font-extrabold tracking-wider text-[11px]">
+                {allowBulkDelete && (
+                  <th className="py-3.5 px-3 text-center w-10 border-r border-slate-200/80">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua laporan pelatihan di halaman ini"
+                      title="Pilih Semua di Halaman Ini"
+                      checked={selection.isAllPageSelected(pageIds)}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selection.isSomePageSelected(pageIds);
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                    />
+                  </th>
+                )}
                 {/* 1. NO */}
                 <th className="py-3.5 px-3 text-center w-12 border-r border-slate-200/80">
                   NO
@@ -681,14 +765,14 @@ export default function LaporanPelatihanPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={8} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 9 : 8} className="py-14 text-center text-slate-500">
                     <Loader2 className="w-7 h-7 animate-spin mx-auto text-primary mb-2.5" />
                     <span className="font-semibold text-xs">Memuat data laporan pelatihan SIPJAKI...</span>
                   </td>
                 </tr>
               ) : paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 9 : 8} className="py-14 text-center text-slate-500">
                     <div className="max-w-xs mx-auto space-y-2">
                       <FileText className="w-9 h-9 text-slate-400 mx-auto" />
                       <p className="font-bold text-slate-800 text-sm">Tidak ada data laporan ditemukan</p>
@@ -700,9 +784,21 @@ export default function LaporanPelatihanPage() {
                 </tr>
               ) : (
                 paginatedData.map((item, index) => {
-                  const rowNumber = (currentPage - 1) * pageSize + index + 1;
+                  const rowNumber = (safePage - 1) * pageSize + index + 1;
+                  const isRowSelected = allowBulkDelete && selection.isSelected(item.id);
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/60 transition-colors">
+                    <tr key={item.id} className={`transition-colors ${isRowSelected ? "bg-blue-50/60" : "hover:bg-slate-50/60"}`}>
+                      {allowBulkDelete && (
+                        <td className="py-4 px-3 text-center border-r border-slate-100">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih laporan ${item.nama_kegiatan}`}
+                            checked={isRowSelected}
+                            onChange={(e) => selection.toggleRow(item.id, e.target.checked)}
+                            className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                          />
+                        </td>
+                      )}
                       {/* 1. NO */}
                       <td className="py-4 px-3 text-center font-bold text-slate-400 border-r border-slate-100">
                         {rowNumber}
@@ -1602,6 +1698,18 @@ export default function LaporanPelatihanPage() {
           </div>
         </div>
       )}
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteModal}
+        onClose={() => setShowBulkDeleteModal(false)}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isSubmitting}
+        entityLabel="laporan pelatihan"
+        items={selectedItemsList.map((item) => ({
+          id: item.id,
+          label: item.nama_kegiatan,
+          subLabel: `TA ${item.tahun} • ${formatTanggalIndo(item.tanggal)} • ${item.jumlah_tkk} ${item.satuan_tkk || "Orang"}`
+        }))}
+      />
     </div>
   );
 }

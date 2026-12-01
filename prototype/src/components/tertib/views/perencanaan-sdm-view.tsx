@@ -1,13 +1,14 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import PerencanaanSubtabNav from "@/components/tertib/perencanaan-subtab-nav";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
 import { mockSDMRecords, SDMRecord } from "@/data/tertib-mock-data";
 import { 
   StatusBadge, FileUploader, DataTableView, 
-  ColumnDef, DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar
+  ColumnDef, DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar,
+  BulkDeleteDialog
 } from "@/components/common";
 import { 
   Users, Plus, Download, FileText, Eye, Shield, 
@@ -16,12 +17,16 @@ import {
 } from "lucide-react";
 import { TEMPLATE_PERENCANAAN_SDM } from "@/lib/sipjaki-templates";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { logDataActivity } from "@/lib/audit-log";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface PerencanaanSDMViewProps {
   tertibType: TertibType;
 }
 
 export default function PerencanaanSDMView({ tertibType }: PerencanaanSDMViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
 
   // Inisialisasi data dari mock data (diurutkan DESC berdasarkan tanggalSuratTugas)
@@ -126,6 +131,9 @@ export default function PerencanaanSDMView({ tertibType }: PerencanaanSDMViewPro
   // State Dialog Konfirmasi Hapus
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<SDMRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<SDMRecord[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // State Mini Modal Upload Dokumen Susulan
   const [docUploadTarget, setDocUploadTarget] = useState<SDMRecord | null>(null);
@@ -372,6 +380,44 @@ export default function PerencanaanSDMView({ tertibType }: PerencanaanSDMViewPro
 
     alert(`Penugasan "${deletingRecord.namaTim}" berhasil dihapus.`);
     setDeletingRecord(null);
+  };
+
+  // Handler Eksekusi Hapus Massal SDM
+  const handleConfirmBulkDelete = async () => {
+    if (bulkDeleteRows.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = bulkDeleteRows.map((r) => r.id);
+      if (isSupabaseConfigured()) {
+        try {
+          const supabase = createClient();
+          if (supabase) {
+            await (supabase as any)
+              .from("pengawasan_sdm_perencanaan")
+              .delete()
+              .in("id", ids);
+          }
+        } catch (err) {
+          console.warn("Supabase bulk delete SDM error:", err);
+        }
+      }
+      const idSet = new Set(ids);
+      setData((prev) => prev.filter((item) => !idSet.has(item.id)));
+      logDataActivity({
+        action: "delete",
+        module: `Perencanaan SDM (${config.shortTitle})`,
+        format: "db",
+        recordCount: ids.length,
+        user: user?.name || "Admin Perencanaan Jakon",
+        status: "success",
+        details: `Hapus massal ${ids.length} penugasan SDM pengawas`
+      });
+      clearBulkSelectionRef.current?.();
+      setBulkDeleteRows([]);
+      alert(`${ids.length} penugasan SDM berhasil dihapus.`);
+    } finally {
+      setIsBulkDeleting(false);
+    }
   };
 
   // Definisi Kolom Tabel (Header Bersih Tanpa Kata SK & Tanpa Wilayah)
@@ -872,6 +918,12 @@ export default function PerencanaanSDMView({ tertibType }: PerencanaanSDMViewPro
           { key: "dokumen", label: "Dokumen Surat Tugas" },
           { key: "status", label: "Status Verifikasi" }
         ]}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="penugasan SDM"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="EDIT"
         actionsRender={(row) => {
           const item = row;
@@ -1845,6 +1897,20 @@ export default function PerencanaanSDMView({ tertibType }: PerencanaanSDMViewPro
           onSave={handleSaveUploadedDoc}
         />
       )}
+
+      {/* Dialog Konfirmasi Hapus Massal SDM */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="penugasan SDM"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.namaTim || r.id,
+          subLabel: `${r.nomorSuratTugas || "-"} • ${r.ketuaTim || "-"} • TA ${r.tahun}`
+        }))}
+      />
     </div>
   );
 }

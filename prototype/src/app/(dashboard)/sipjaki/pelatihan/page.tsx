@@ -16,7 +16,10 @@ import {
   PelatihanSipjakiItem, PelatihanSipjakiInsert, DataSourceStatus 
 } from "@/lib/services/pelatihan-service";
 import BatchImportModal, { BatchColumnDef } from "@/components/common/batch-import-modal";
+import { BulkDeleteDialog } from "@/components/common";
 import { exportToSpreadsheet, ExportColumn } from "@/lib/export-utils";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { logDataActivity } from "@/lib/audit-log";
 
 // Definisi Kolom Impor Batch
 const IMPORT_COLUMNS_PELATIHAN: BatchColumnDef[] = [
@@ -43,6 +46,8 @@ const METODE_PELATIHAN_LIST = [
 ];
 
 export default function DashboardPelatihanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "training");
   const currentYearStr = "2026";
 
   // Data state
@@ -205,10 +210,16 @@ export default function DashboardPelatihanPage() {
 
   // Paged Data
   const totalPages = Math.ceil(sortedData.length / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedData = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return sortedData.slice(start, start + pageSize);
-  }, [sortedData, currentPage, pageSize]);
+  }, [sortedData, safePage, pageSize]);
+
+  const selectedItemsList = useMemo(
+    () => sortedData.filter((item) => selectedIds.has(item.id)),
+    [sortedData, selectedIds]
+  );
 
   // Dynamic Metrics
   const totalKegiatan = filteredData.length;
@@ -411,10 +422,21 @@ export default function DashboardPelatihanPage() {
     if (selectedIds.size === 0) return;
     setIsSubmitting(true);
     try {
-      await bulkDeletePelatihanSipjaki(Array.from(selectedIds));
-      triggerNotice(`${selectedIds.size} kegiatan pelatihan berhasil dihapus.`);
+      const ids = Array.from(selectedIds);
+      const idSet = new Set(ids);
+      await bulkDeletePelatihanSipjaki(ids);
+      setPelatihanList((prev) => prev.filter((item) => !idSet.has(item.id)));
+      logDataActivity({
+        action: "delete",
+        module: "Dashboard Pelatihan SIPJAKI",
+        format: "db",
+        recordCount: ids.length,
+        user: user?.name || "Admin Pelatihan",
+        status: "success",
+        details: `Hapus massal ${ids.length} kegiatan pelatihan SIPJAKI`
+      });
+      triggerNotice(`${ids.length} kegiatan pelatihan berhasil dihapus.`);
       setSelectedIds(new Set());
-      await loadData();
       setShowBulkDeleteModal(false);
     } catch (err) {
       console.error("Gagal menghapus beberapa data:", err);
@@ -743,7 +765,7 @@ export default function DashboardPelatihanPage() {
           )}
 
           {/* Tombol Hapus Terpilih */}
-          {selectedIds.size > 0 && (
+          {allowBulkDelete && selectedIds.size > 0 && (
             <button
               onClick={() => setShowBulkDeleteModal(true)}
               className="inline-flex items-center gap-1.5 text-xs text-rose-700 hover:text-rose-800 font-bold px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 transition-colors shadow-2xs cursor-pointer animate-in fade-in"
@@ -1583,42 +1605,18 @@ export default function DashboardPelatihanPage() {
       {/* ========================================================================= */}
       {/* MODAL 4: DIALOG KONFIRMASI HAPUS MASSAL                                   */}
       {/* ========================================================================= */}
-      {showBulkDeleteModal && selectedIds.size > 0 && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-[420px] text-center p-7 animate-in zoom-in-95 duration-150">
-            <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4 border border-rose-200 shadow-2xs">
-              <Trash2 className="w-7 h-7" />
-            </div>
-
-            <h3 className="text-base font-black text-slate-900 mb-1.5">
-              Hapus {selectedIds.size} Kegiatan Terpilih?
-            </h3>
-            
-            <p className="text-xs text-slate-500 mb-6 leading-relaxed">
-              Seluruh data kegiatan pelatihan yang dicentang akan dihapus secara permanen dari basis data SIPJAKI.
-            </p>
-
-            <div className="flex items-center justify-center gap-3">
-              <button
-                type="button"
-                onClick={() => setShowBulkDeleteModal(false)}
-                className="px-5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors shadow-2xs cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={handleConfirmBulkDelete}
-                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 transition-colors shadow-xs cursor-pointer disabled:opacity-50"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{isSubmitting ? "Menghapus..." : `Hapus ${selectedIds.size} Baris`}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteModal && selectedIds.size > 0}
+        onClose={() => setShowBulkDeleteModal(false)}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isSubmitting}
+        entityLabel="kegiatan pelatihan"
+        items={selectedItemsList.map((item) => ({
+          id: item.id,
+          label: item.nama_kegiatan,
+          subLabel: `TA ${item.tahun} • ${item.metode} • ${item.lokasi}`
+        }))}
+      />
 
       {/* ========================================================================= */}
       {/* MODAL 5: DETAIL RINCIAN KEGIATAN PELATIHAN (MATA)                         */}

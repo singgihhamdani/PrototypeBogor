@@ -57,34 +57,46 @@ export default function RiwayatDataPage() {
       key: "action",
       label: "TIPE OPERASI",
       align: "center",
-      render: (row) => (
-        <span
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "5px",
-            padding: "4px 10px",
-            borderRadius: "9999px",
-            fontSize: "11px",
-            fontWeight: 800,
-            backgroundColor: row.action === "export" ? "#EBF2FA" : "#ECFDF5",
-            color: row.action === "export" ? "#0F2E5C" : "#065F46",
-            border: `1px solid ${row.action === "export" ? "#BFDBFE" : "#A7F3D0"}`
-          }}
-        >
-          {row.action === "export" ? (
-            <>
-              <Download style={{ width: "12px", height: "12px", color: "#2563EB" }} />
-              <span>Ekspor SIPJAKI</span>
-            </>
-          ) : (
-            <>
-              <UploadCloud style={{ width: "12px", height: "12px", color: "#059669" }} />
-              <span>Impor Berkas</span>
-            </>
-          )}
-        </span>
-      )
+      render: (row) => {
+        const isExport = row.action === "export";
+        const isDelete = row.action === "delete";
+        const badgeBg = isExport ? "#EBF2FA" : isDelete ? "#FEE2E2" : "#ECFDF5";
+        const badgeColor = isExport ? "#0F2E5C" : isDelete ? "#991B1B" : "#065F46";
+        const badgeBorder = isExport ? "#BFDBFE" : isDelete ? "#FECACA" : "#A7F3D0";
+        return (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              padding: "4px 10px",
+              borderRadius: "9999px",
+              fontSize: "11px",
+              fontWeight: 800,
+              backgroundColor: badgeBg,
+              color: badgeColor,
+              border: `1px solid ${badgeBorder}`
+            }}
+          >
+            {isExport ? (
+              <>
+                <Download style={{ width: "12px", height: "12px", color: "#2563EB" }} />
+                <span>Ekspor SIPJAKI</span>
+              </>
+            ) : isDelete ? (
+              <>
+                <Trash2 style={{ width: "12px", height: "12px", color: "#DC2626" }} />
+                <span>Hapus Data</span>
+              </>
+            ) : (
+              <>
+                <UploadCloud style={{ width: "12px", height: "12px", color: "#059669" }} />
+                <span>Impor Berkas</span>
+              </>
+            )}
+          </span>
+        );
+      }
     },
     {
       key: "module",
@@ -315,7 +327,8 @@ export default function RiwayatDataPage() {
           {[
             { id: "Semua", label: "Semua Aktivitas" },
             { id: "export", label: "Ekspor Saja" },
-            { id: "import", label: "Impor Saja" }
+            { id: "import", label: "Impor Saja" },
+            { id: "delete", label: "Hapus Data" }
           ].map((btn) => (
             <button
               key={btn.id}

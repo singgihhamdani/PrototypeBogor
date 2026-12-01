@@ -1,5 +1,5 @@
 "use client";
-import React, { useState } from "react";
+import React, { useState, useRef } from "react";
 import { 
   BookOpen, Search, Download, Calendar, FileText, 
   Plus, CheckCircle2, Eye, Trash2, ShieldCheck, 
@@ -14,9 +14,11 @@ import BatchImportModal from "@/components/common/batch-import-modal";
 import DocStatusBadge from "@/components/common/doc-status-badge";
 import DocumentUploadMiniModal from "@/components/common/document-upload-mini-modal";
 import DocCompletionBar from "@/components/common/doc-completion-bar";
+import BulkDeleteDialog from "@/components/common/bulk-delete-dialog";
 import { TEMPLATE_REGULASI } from "@/lib/sipjaki-templates";
 import { logDataActivity } from "@/lib/audit-log";
 import { useResponsive } from "@/lib/use-responsive";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 export interface RegulationItem {
   id: string;
@@ -54,6 +56,8 @@ const CATEGORIES = [
 ];
 
 export default function RegulasiPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "cms");
   const { isMobile, isMounted } = useResponsive();
   const [regulations, setRegulations] = useState<RegulationItem[]>(initialRegulations);
   const [activeTab, setActiveTab] = useState<"katalog" | "cms">("katalog");
@@ -66,6 +70,8 @@ export default function RegulasiPage() {
   const [docUploadTarget, setDocUploadTarget] = useState<RegulationItem | null>(null);
   const [filterDocPending, setFilterDocPending] = useState(false);
   const [selectedReg, setSelectedReg] = useState<RegulationItem | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<RegulationItem[]>([]);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -227,9 +233,28 @@ export default function RegulasiPage() {
   };
 
   const handleDelete = (id: string) => {
-    if (confirm("Apakah Anda yakin ingin menghapus data regulasi ini?")) {
-      setRegulations(regulations.filter(r => r.id !== id));
+    const found = regulations.find((r) => r.id === id);
+    if (found) {
+      setBulkDeleteRows([found]);
     }
+  };
+
+  const handleConfirmBulkDelete = () => {
+    if (bulkDeleteRows.length === 0) return;
+    const ids = bulkDeleteRows.map((r) => r.id);
+    const idSet = new Set(ids);
+    setRegulations((prev) => prev.filter((r) => !idSet.has(r.id)));
+    logDataActivity({
+      action: "delete",
+      module: "Katalog Regulasi Jasa Konstruksi",
+      format: "db",
+      recordCount: ids.length,
+      user: user?.name || "Admin CMS",
+      status: "success",
+      details: `Menghapus ${ids.length} data regulasi (${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", ..." : ""})`
+    });
+    clearBulkSelectionRef.current?.();
+    setBulkDeleteRows([]);
   };
 
   const handleToggleStatus = (id: string) => {
@@ -743,6 +768,12 @@ export default function RegulasiPage() {
             exportFileName="regulasi-jasa-konstruksi-bogor"
             sipjakiTemplate={TEMPLATE_REGULASI}
             exportColumns={TEMPLATE_REGULASI.columns}
+            selectable={allowBulkDelete}
+            bulkEntityLabel="regulasi"
+            onBulkDelete={(rows, clearSelection) => {
+              clearBulkSelectionRef.current = clearSelection;
+              setBulkDeleteRows(rows);
+            }}
             actionsHeader="AKSI KELOLA"
           actionsRender={(row) => (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
@@ -1180,6 +1211,19 @@ export default function RegulasiPage() {
         onClose={() => setIsBatchImportOpen(false)}
         template={TEMPLATE_REGULASI}
         onCommit={handleBatchCommit}
+      />
+
+      {/* Dialog Konfirmasi Hapus Regulasi (Tunggal / Massal) */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        entityLabel="data regulasi"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: `${r.number} — ${r.title}`,
+          subLabel: `${r.category} • Tahun ${r.year} • ${r.status}`
+        }))}
       />
     </div>
   );

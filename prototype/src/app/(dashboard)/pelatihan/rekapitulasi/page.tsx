@@ -15,11 +15,18 @@ import {
   createRekapitulasiPelatihanSipjaki,
   updateRekapitulasiPelatihanSipjaki,
   deleteRekapitulasiPelatihanSipjaki,
+  bulkDeleteRekapitulasiPelatihanSipjaki,
   RekapitulasiPelatihanSipjakiItem,
   DataSourceStatus
 } from "@/lib/services/pelatihan-service";
+import { BulkActionBar, BulkDeleteDialog } from "@/components/common";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 export default function RekapitulasiPelatihanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "training");
   const currentYearStr = "2026";
 
   // Data state
@@ -78,6 +85,8 @@ export default function RekapitulasiPelatihanPage() {
     tahun: string;
     wilayah: string;
   } | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
 
   // Toast feedback
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -200,10 +209,19 @@ export default function RekapitulasiPelatihanPage() {
 
   // Paginated Data
   const totalPages = Math.ceil(sortedData.length / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedData = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return sortedData.slice(start, start + pageSize);
-  }, [sortedData, currentPage, pageSize]);
+  }, [sortedData, safePage, pageSize]);
+
+  const sortedIds = useMemo(() => sortedData.map((item) => item.id), [sortedData]);
+  const selection = useTableSelection(sortedIds);
+  const pageIds = useMemo(() => paginatedData.map((item) => item.id), [paginatedData]);
+  const selectedItemsList = useMemo(
+    () => sortedData.filter((item) => selection.isSelected(item.id)),
+    [sortedData, selection]
+  );
 
   // Sort Handler
   const handleSort = (field: keyof RekapitulasiPelatihanSipjakiItem | "capaian_pct") => {
@@ -331,14 +349,55 @@ export default function RekapitulasiPelatihanPage() {
     try {
       const res = await deleteRekapitulasiPelatihanSipjaki(deletingItem.id);
       if (res.success) {
+        setRekapList((prev) => prev.filter((item) => item.id !== deletingItem.id));
+        logDataActivity({
+          action: "delete",
+          module: "Rekapitulasi Pelatihan TKK",
+          format: "db",
+          recordCount: 1,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Menghapus data rekapitulasi TA ${deletingItem.tahun} (ID: ${deletingItem.id})`
+        });
         triggerNotice(`Data Rekapitulasi TA ${deletingItem.tahun} berhasil dihapus.`);
         setDeleteConfirmOpen(false);
-        loadData();
       } else {
         alert(res.error || "Gagal menghapus data.");
       }
     } catch (err: any) {
       alert("Terjadi kesalahan saat menghapus data: " + err.message);
+    }
+  };
+
+  // Handle Confirm Bulk Delete
+  const handleConfirmBulkDelete = async () => {
+    if (selectedItemsList.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = selectedItemsList.map((item) => item.id);
+      const res = await bulkDeleteRekapitulasiPelatihanSipjaki(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setRekapList((prev) => prev.filter((item) => !idSet.has(item.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Rekapitulasi Pelatihan TKK",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Hapus massal ${ids.length} data rekapitulasi pelatihan`
+        });
+        triggerNotice(`${ids.length} data rekapitulasi terpilih berhasil dihapus.`);
+        selection.clearSelection();
+        setBulkDeleteOpen(false);
+      } else {
+        alert(res.error || "Gagal menghapus data rekapitulasi terpilih.");
+      }
+    } catch (err: any) {
+      alert("Terjadi kesalahan saat menghapus data terpilih: " + err.message);
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -584,10 +643,36 @@ export default function RekapitulasiPelatihanPage() {
 
       {/* 4. Tabel Rekapitulasi TKK (Light Surface Style Sesuai Acuan Asli SIPJAKI PUPR - Bersih, Luas & Rapi) */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {allowBulkDelete && selection.selectedCount > 0 && (
+          <div className="p-3 px-4 border-b border-slate-200 bg-slate-50/70">
+            <BulkActionBar
+              selectedCount={selection.selectedCount}
+              onClearSelection={selection.clearSelection}
+              entityLabel="rekapitulasi"
+              disabled={isBulkDeleting}
+              onDeleteClick={() => setBulkDeleteOpen(true)}
+            />
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
               <tr className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase font-extrabold tracking-wider text-[11px]">
+                {allowBulkDelete && (
+                  <th className="py-3.5 px-3 text-center w-10 border-r border-slate-200/80">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua data rekapitulasi di halaman ini"
+                      title="Pilih Semua di Halaman Ini"
+                      checked={selection.isAllPageSelected(pageIds)}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selection.isSomePageSelected(pageIds);
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                    />
+                  </th>
+                )}
                 {/* 1. NO */}
                 <th className="py-3.5 px-3 text-center w-12 border-r border-slate-200/80">
                   NO
@@ -677,14 +762,14 @@ export default function RekapitulasiPelatihanPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={9} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 10 : 9} className="py-14 text-center text-slate-500">
                     <Loader2 className="w-7 h-7 animate-spin mx-auto text-primary mb-2.5" />
                     <span className="font-semibold text-xs">Memuat data rekapitulasi TKK SIPJAKI...</span>
                   </td>
                 </tr>
               ) : paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 10 : 9} className="py-14 text-center text-slate-500">
                     <div className="max-w-xs mx-auto space-y-2">
                       <FileText className="w-9 h-9 text-slate-400 mx-auto" />
                       <p className="font-bold text-slate-800 text-sm">Tidak ada data rekapitulasi ditemukan</p>
@@ -696,10 +781,22 @@ export default function RekapitulasiPelatihanPage() {
                 </tr>
               ) : (
                 paginatedData.map((item, index) => {
-                  const rowNumber = (currentPage - 1) * pageSize + index + 1;
+                  const rowNumber = (safePage - 1) * pageSize + index + 1;
                   const capaianVal = Number(item.capaian_pct) || (item.target > 0 ? Math.round((item.terpenuhi / item.target) * 100) : 0);
+                  const isRowSelected = allowBulkDelete && selection.isSelected(item.id);
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/60 transition-colors">
+                    <tr key={item.id} className={`transition-colors ${isRowSelected ? "bg-blue-50/60" : "hover:bg-slate-50/60"}`}>
+                      {allowBulkDelete && (
+                        <td className="py-4 px-3 text-center border-r border-slate-100">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih rekapitulasi TA ${item.tahun}`}
+                            checked={isRowSelected}
+                            onChange={(e) => selection.toggleRow(item.id, e.target.checked)}
+                            className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                          />
+                        </td>
+                      )}
                       {/* 1. NO */}
                       <td className="py-4 px-3 text-center font-bold text-slate-400 border-r border-slate-100">
                         {rowNumber}
@@ -1525,6 +1622,18 @@ export default function RekapitulasiPelatihanPage() {
           </div>
         </div>
       )}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteOpen}
+        onClose={() => setBulkDeleteOpen(false)}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="data rekapitulasi"
+        items={selectedItemsList.map((item) => ({
+          id: item.id,
+          label: `TA ${item.tahun} — ${item.kab_kota || "KABUPATEN BOGOR"} (${item.terpenuhi}/${item.target})`,
+          subLabel: `ID: ${item.id} • Total TKK: ${item.total_tkk} Orang`
+        }))}
+      />
     </div>
   );
 }

@@ -351,3 +351,31 @@ export async function deletePelaporanRecord(id: string): Promise<{ success: bool
 
   return { success: true };
 }
+
+/**
+ * Menghapus banyak arsip pelaporan pengawasan sekaligus dari Supabase
+ */
+export async function bulkDeletePelaporanRecords(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client.from("pengawasan_pelaporan") as any)
+          .delete()
+          .in("id", ids);
+
+        if (error) throw error;
+        return { success: true, count: ids.length };
+      }
+    } catch (err: any) {
+      console.error("Gagal bulk hapus data pengawasan_pelaporan:", err);
+      return { success: false, count: 0, error: err.message };
+    }
+  }
+
+  return { success: true, count: ids.length };
+}

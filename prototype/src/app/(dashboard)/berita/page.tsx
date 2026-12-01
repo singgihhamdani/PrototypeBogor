@@ -13,6 +13,10 @@ import {
   Scale, ShieldAlert, Sparkles, Filter, RotateCcw, ChevronRight
 } from "lucide-react";
 import newsData from "@/data/news.json";
+import { BulkActionBar, BulkDeleteDialog } from "@/components/common";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 export interface NewsItem {
   id: string;
@@ -45,6 +49,8 @@ const initialNewsList: NewsItem[] = (newsData as any[]).map((n, i) => ({
 }));
 
 export default function BeritaPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "cms");
   const [newsList, setNewsList] = useState<NewsItem[]>(initialNewsList);
   const [activeTab, setActiveTab] = useState<"cms" | "portal">("cms"); // Default CMS untuk pengelolaan Data Kebijakan SIPJAKI
   const [search, setSearch] = useState("");
@@ -62,6 +68,7 @@ export default function BeritaPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedNewsDetail, setSelectedNewsDetail] = useState<NewsItem | null>(null);
   const [deleteConfirmItem, setDeleteConfirmItem] = useState<NewsItem | null>(null);
+  const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
 
   // Toast feedback
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -277,8 +284,37 @@ export default function BeritaPage() {
   const handleConfirmDelete = () => {
     if (!deleteConfirmItem) return;
     setNewsList(prev => prev.filter(item => item.id !== deleteConfirmItem.id));
+    logDataActivity({
+      action: "delete",
+      module: "Portal Berita & Kebijakan",
+      format: "db",
+      recordCount: 1,
+      user: user?.name || "Admin CMS",
+      status: "success",
+      details: `Menghapus warta/kebijakan "${deleteConfirmItem.title}" (ID: ${deleteConfirmItem.id})`
+    });
     triggerNotice(`Warta/Laporan "${deleteConfirmItem.title}" berhasil dihapus.`);
     setDeleteConfirmItem(null);
+  };
+
+  // Bulk Delete Handler
+  const handleConfirmBulkDelete = () => {
+    if (selectedItemsList.length === 0) return;
+    const ids = selectedItemsList.map((i) => i.id);
+    const idSet = new Set(ids);
+    setNewsList(prev => prev.filter(item => !idSet.has(item.id)));
+    logDataActivity({
+      action: "delete",
+      module: "Portal Berita & Kebijakan",
+      format: "db",
+      recordCount: ids.length,
+      user: user?.name || "Admin CMS",
+      status: "success",
+      details: `Hapus massal ${ids.length} warta/kebijakan`
+    });
+    selection.clearSelection();
+    setShowBulkDeleteDialog(false);
+    triggerNotice(`${ids.length} warta/kebijakan terpilih berhasil dihapus.`);
   };
 
   // Quick Status Toggle
@@ -344,6 +380,13 @@ export default function BeritaPage() {
     }
     return list;
   }, [filteredData, sortBy]);
+
+  const sortedIds = useMemo(() => sortedData.map((item) => item.id), [sortedData]);
+  const selection = useTableSelection(sortedIds);
+  const selectedItemsList = useMemo(
+    () => sortedData.filter((item) => selection.isSelected(item.id)),
+    [sortedData, selection]
+  );
 
   // Statistik Atas
   const stats = useMemo(() => {
@@ -602,10 +645,35 @@ export default function BeritaPage() {
       {/* 5. TAB 1: TABEL MANAJEMEN DATA KEBIJAKAN (CMS LIGHT SURFACE) */}
       {activeTab === "cms" && (
         <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+          {allowBulkDelete && selection.selectedCount > 0 && (
+            <div className="p-3 px-4 border-b border-slate-200 bg-slate-50/70">
+              <BulkActionBar
+                selectedCount={selection.selectedCount}
+                onClearSelection={selection.clearSelection}
+                entityLabel="warta/kebijakan"
+                onDeleteClick={() => setShowBulkDeleteDialog(true)}
+              />
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase font-extrabold tracking-wider text-[11px]">
+                  {allowBulkDelete && (
+                    <th className="py-3.5 px-3 text-center w-10 border-r border-slate-200/80">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih semua warta atau kebijakan"
+                        title="Pilih Semua"
+                        checked={selection.isAllPageSelected(sortedIds)}
+                        ref={(el) => {
+                          if (el) el.indeterminate = selection.isSomePageSelected(sortedIds);
+                        }}
+                        onChange={(e) => selection.togglePage(sortedIds, e.target.checked)}
+                        className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                      />
+                    </th>
+                  )}
                   {/* 1. NO */}
                   <th className="py-3.5 px-3 text-center w-12 border-r border-slate-200/80">
                     NO
@@ -637,11 +705,24 @@ export default function BeritaPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {sortedData.map((item, index) => (
+                {sortedData.map((item, index) => {
+                  const isRowSelected = allowBulkDelete && selection.isSelected(item.id);
+                  return (
                   <tr 
                     key={item.id} 
-                    className="hover:bg-blue-50/40 transition-colors group"
+                    className={`transition-colors group ${isRowSelected ? "bg-blue-50/60" : "hover:bg-blue-50/40"}`}
                   >
+                    {allowBulkDelete && (
+                      <td className="py-3.5 px-3 text-center border-r border-slate-100">
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih warta ${item.title}`}
+                          checked={isRowSelected}
+                          onChange={(e) => selection.toggleRow(item.id, e.target.checked)}
+                          className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                        />
+                      </td>
+                    )}
                     {/* NO */}
                     <td className="py-3.5 px-3 text-center font-bold text-slate-500 border-r border-slate-100">
                       {index + 1}
@@ -782,11 +863,12 @@ export default function BeritaPage() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
 
                 {sortedData.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="py-12 text-center text-slate-400 font-medium">
+                    <td colSpan={allowBulkDelete ? 8 : 7} className="py-12 text-center text-slate-400 font-medium">
                       Tidak ada dokumen kebijakan yang cocok dengan kriteria filter Anda.
                     </td>
                   </tr>
@@ -1532,6 +1614,18 @@ export default function BeritaPage() {
           </div>
         </div>
       )}
+
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteDialog}
+        onClose={() => setShowBulkDeleteDialog(false)}
+        onConfirm={handleConfirmBulkDelete}
+        entityLabel="warta/kebijakan"
+        items={selectedItemsList.map((item) => ({
+          id: item.id,
+          label: item.title,
+          subLabel: `${item.id} • ${item.category} • ${item.date}`
+        }))}
+      />
 
     </div>
   );

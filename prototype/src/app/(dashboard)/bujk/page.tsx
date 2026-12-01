@@ -1,9 +1,9 @@
 "use client";
 import { useState, useEffect } from "react";
 import { 
-  Building2, Search, Plus, Download, Eye, ChevronRight, 
-  Award, ShieldCheck, Filter, FileSpreadsheet, Database as DbIcon,
-  CheckCircle2, AlertTriangle, Loader2, Sparkles
+  Building2, Search, Plus, Download, Eye, ChevronRight, ChevronLeft,
+  Award, ShieldCheck, FileSpreadsheet, Database as DbIcon,
+  CheckCircle2, AlertTriangle, Loader2, X
 } from "lucide-react";
 import Link from "next/link";
 import { exportToSpreadsheet } from "@/lib/export-utils";
@@ -11,9 +11,10 @@ import { TEMPLATE_BUJK } from "@/lib/sipjaki-templates";
 import BatchImportModal from "@/components/common/batch-import-modal";
 import { ModalForm } from "@/components/common";
 import { 
-  fetchBUJKList, createBUJK, batchInsertBUJK, checkNIBExists,
-  BUJKItem, DataSourceStatus 
+  fetchBUJKList, createBUJK, importBUJKMasterDetailBatch, checkNIBExists,
+  DataSourceStatus
 } from "@/lib/services/master-data";
+import { groupAndDeduplicateBUJKRows } from "@/lib/bujk-import-parser";
 import { createClient } from "@/lib/supabase/client";
 
 export default function BUJKPage() {
@@ -25,10 +26,18 @@ export default function BUJKPage() {
   });
   const [search, setSearch] = useState("");
   const [filterQual, setFilterQual] = useState("Semua");
+  const [currentPage, setCurrentPage] = useState(1);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nibWarning, setNibWarning] = useState<string | null>(null);
+  const [importFeedback, setImportFeedback] = useState<{
+    type: "success" | "error";
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  const PAGE_SIZE = 25;
 
   // Form State untuk Tambah BUJK Baru
   const [newBujk, setNewBujk] = useState({
@@ -37,6 +46,8 @@ export default function BUJKPage() {
     nib: "",
     npwp: "",
     leader: "",
+    namaPjtbu: "",
+    asosiasi: "",
     qualification: "Kecil",
     district: "Cibinong",
     address: "",
@@ -70,22 +81,25 @@ export default function BUJKPage() {
     setLoading(true);
     try {
       const res = await fetchBUJKList();
-      // Format data untuk tabel UI
+      // Format data untuk tabel UI (kolom SBU AKTIF dihitung dari bujk_sbu yang masih aktif)
       const formatted = res.data.map((item) => ({
         id: item.id,
         name: item.nama_badan_usaha,
-        type: item.bentuk_usaha,
+        type: item.bentuk_usaha || "-",
         nib: item.nib,
-        npwp: item.npwp,
-        leader: item.penanggung_jawab,
+        npwp: item.npwp || "-",
+        leader: item.nama_pjbu || item.penanggung_jawab || "-",
+        namaPjtbu: item.nama_pjtbu || "-",
+        asosiasi: item.asosiasi || "-",
         qualification: item.kualifikasi,
-        district: item.kecamatan,
+        district: item.kecamatan || "-",
         districtId: item.kode_kecamatan || "01",
-        sbuCount: item.jumlah_sbu,
+        sbuCount: item.sbu_aktif_count ?? item.jumlah_sbu ?? 0,
+        sbuTotalCount: item.sbu_total_count ?? item.jumlah_sbu ?? 0,
         status: item.status_verifikasi,
         phone: item.telepon || "-",
         email: item.email || "-",
-        address: item.alamat,
+        address: item.alamat || "-",
         sbuExpiry: item.tanggal_kedaluwarsa_sbu || "2027-12-31",
         projectsActive: item.proyek_aktif_count
       }));
@@ -101,12 +115,15 @@ export default function BUJKPage() {
   useEffect(() => {
     loadData();
 
-    // Supabase Realtime subscription untuk mendeteksi penambahan BUJK baru secara otomatis
+    // Supabase Realtime subscription untuk mendeteksi perubahan bujk & bujk_sbu secara otomatis
     const client = createClient();
     if (client) {
       const channel = client
         .channel("realtime-bujk-list")
         .on("postgres_changes", { event: "*", schema: "public", table: "bujk" }, () => {
+          loadData();
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "bujk_sbu" }, () => {
           loadData();
         })
         .subscribe();
@@ -118,13 +135,25 @@ export default function BUJKPage() {
   }, []);
 
   const filtered = bujkList.filter((b) => {
-    const matchSearch = (b.name || "").toLowerCase().includes(search.toLowerCase()) || 
-                        (b.nib || "").includes(search) || 
-                        (b.district || "").toLowerCase().includes(search.toLowerCase()) ||
-                        (b.leader || "").toLowerCase().includes(search.toLowerCase());
+    const q = search.toLowerCase();
+    const matchSearch =
+      !q ||
+      (b.name || "").toLowerCase().includes(q) ||
+      (b.nib || "").includes(search) ||
+      (b.district || "").toLowerCase().includes(q) ||
+      (b.leader || "").toLowerCase().includes(q) ||
+      (b.asosiasi || "").toLowerCase().includes(q) ||
+      (b.address || "").toLowerCase().includes(q);
     const matchQual = filterQual === "Semua" || b.qualification === filterQual;
     return matchSearch && matchQual;
   });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const paginatedList = filtered.slice(
+    (safeCurrentPage - 1) * PAGE_SIZE,
+    safeCurrentPage * PAGE_SIZE
+  );
 
   const stats = [
     { label: "Total BUJK Terdaftar", value: bujkList.length, sub: "Tervalidasi OSS & LPJK", color: "#0F2E5C", bg: "#EBF2FA", icon: Building2 },
@@ -134,30 +163,25 @@ export default function BUJKPage() {
   ];
 
   const handleBatchCommit = async (parsedData: Record<string, any>[]) => {
-    const newItems = parsedData.map((d, i) => {
-      const id = d.id || `B0${bujkList.length + i + 1}`;
-      return {
-        id,
-        nama_badan_usaha: d.name || "BUJK Baru",
-        bentuk_usaha: (d.type as any) || "PT",
-        nib: d.nib || String(Date.now()).slice(-13),
-        npwp: d.npwp || "01.234.567.8-000.000",
-        penanggung_jawab: d.leader || "Pimpinan Perusahaan",
-        kualifikasi: (d.qualification as any) || "Kecil",
-        kecamatan: d.district || "Cibinong",
-        kode_kecamatan: "01",
-        alamat: d.address || "Kabupaten Bogor",
-        telepon: d.phone || "081234567890",
-        email: d.email || "info@bujk.co.id",
-        jumlah_sbu: Number(d.sbuCount) || 1,
-        tanggal_kedaluwarsa_sbu: d.sbuExpiry || "2027-12-31",
-        status_verifikasi: (d.status as any) || "Aktif",
-        proyek_aktif_count: 0
-      };
-    });
+    const grouped = groupAndDeduplicateBUJKRows(parsedData);
+    const res = await importBUJKMasterDetailBatch(grouped.masterRecords, grouped.sbuRecords);
 
-    // Simpan ke Supabase jika aktif
-    await batchInsertBUJK(newItems);
+    if (res.success) {
+      const totalSkipped = grouped.summary.duplicateSbuSkipped + res.sbuSkippedDuplicateCount;
+      setImportFeedback({
+        type: "success",
+        title: "Impor Master BUJK & Rincian SBU Berhasil",
+        detail: `${res.companyCount} perusahaan unik (NIB) diperbarui, ${res.sbuInsertedCount} rincian KBLI/SBU unik disimpan, dan ${totalSkipped} baris duplikat identik disaring.`
+      });
+    } else {
+      setImportFeedback({
+        type: "error",
+        title: "Sebagian/Seluruh Impor Gagal Disimpan",
+        detail: res.error || "Terjadi kesalahan saat menyimpan ke PostgreSQL."
+      });
+    }
+
+    setCurrentPage(1);
     await loadData();
     setShowImportModal(false);
   };
@@ -174,20 +198,23 @@ export default function BUJKPage() {
     }
     setIsSubmitting(true);
     try {
-      const generatedId = `B0${String(bujkList.length + 1).padStart(2, "0")}`;
+      const generatedId = `BUJK-${newBujk.nib.trim()}`;
       const payload = {
         id: generatedId,
         nama_badan_usaha: newBujk.name,
         bentuk_usaha: newBujk.type as any,
-        nib: newBujk.nib,
-        npwp: newBujk.npwp,
+        nib: newBujk.nib.trim(),
+        npwp: newBujk.npwp || null,
         penanggung_jawab: newBujk.leader,
+        nama_pjbu: newBujk.leader,
+        nama_pjtbu: newBujk.namaPjtbu || null,
+        asosiasi: newBujk.asosiasi || null,
         kualifikasi: newBujk.qualification as any,
-        kecamatan: newBujk.district,
+        kecamatan: newBujk.district || null,
         kode_kecamatan: "01",
         alamat: newBujk.address,
-        telepon: newBujk.phone,
-        email: newBujk.email,
+        telepon: newBujk.phone || null,
+        email: newBujk.email || null,
         jumlah_sbu: Number(newBujk.sbuCount) || 1,
         tanggal_kedaluwarsa_sbu: newBujk.sbuExpiry,
         status_verifikasi: "Aktif" as any,
@@ -203,6 +230,8 @@ export default function BUJKPage() {
           nib: "",
           npwp: "",
           leader: "",
+          namaPjtbu: "",
+          asosiasi: "",
           qualification: "Kecil",
           district: "Cibinong",
           address: "",
@@ -338,6 +367,40 @@ export default function BUJKPage() {
         </div>
       </div>
 
+      {/* Feedback Banner Pasca Import */}
+      {importFeedback && (
+        <div
+          data-testid="bujk-import-feedback"
+          style={{
+            borderRadius: "14px",
+            padding: "14px 18px",
+            backgroundColor: importFeedback.type === "success" ? "#ECFDF5" : "#FEF2F2",
+            border: `1px solid ${importFeedback.type === "success" ? "#A7F3D0" : "#FECACA"}`,
+            color: importFeedback.type === "success" ? "#065F46" : "#991B1B",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px"
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: "10px" }}>
+            <CheckCircle2 style={{ width: "18px", height: "18px", flexShrink: 0, marginTop: "2px" }} />
+            <div>
+              <p style={{ margin: 0, fontSize: "13px", fontWeight: 800 }}>{importFeedback.title}</p>
+              <p style={{ margin: "2px 0 0 0", fontSize: "12px", fontWeight: 500 }}>{importFeedback.detail}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImportFeedback(null)}
+            style={{ background: "transparent", border: "none", cursor: "pointer", color: "inherit", padding: "4px" }}
+            aria-label="Tutup notifikasi"
+          >
+            <X style={{ width: "16px", height: "16px" }} />
+          </button>
+        </div>
+      )}
+
       {/* 4 Stats Cards */}
       <div 
         style={{
@@ -420,8 +483,11 @@ export default function BUJKPage() {
           <input
             type="text" 
             value={search} 
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari berdasarkan nama BUJK, NIB, Direktur, atau Kecamatan..."
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder="Cari berdasarkan nama BUJK, NIB, PJBU, Asosiasi, atau Alamat..."
             style={{
               width: "100%",
               height: "40px",
@@ -438,13 +504,16 @@ export default function BUJKPage() {
         </div>
 
         {/* Qualification Tabs */}
-        <div style={{ display: "flex", alignItems: "center", gap: "6px", backgroundColor: "#F1F5F9", padding: "4px", borderRadius: "10px" }}>
-          {["Semua", "Besar", "Menengah", "Kecil"].map((q) => {
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", backgroundColor: "#F1F5F9", padding: "4px", borderRadius: "10px", flexWrap: "wrap" }}>
+          {["Semua", "Besar", "Menengah", "Kecil", "Spesialis"].map((q) => {
             const isSelected = filterQual === q;
             return (
               <button
                 key={q}
-                onClick={() => setFilterQual(q)}
+                onClick={() => {
+                  setFilterQual(q);
+                  setCurrentPage(1);
+                }}
                 style={{
                   padding: "6px 14px",
                   borderRadius: "8px",
@@ -499,20 +568,20 @@ export default function BUJKPage() {
                     </div>
                   </td>
                 </tr>
-              ) : filtered.length === 0 ? (
+              ) : paginatedList.length === 0 ? (
                 <tr>
                   <td colSpan={9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
                     Tidak ada data BUJK yang sesuai dengan kriteria pencarian.
                   </td>
                 </tr>
               ) : (
-                filtered.map((b, i) => (
+                paginatedList.map((b, i) => (
                   <tr 
                     key={b.id} 
                     style={{ borderBottom: "1px solid #F1F5F9", transition: "background-color 0.15s ease" }}
                   >
                     <td style={{ padding: "16px 18px", color: "#64748B", fontWeight: 600 }}>
-                      {i + 1}
+                      {(safeCurrentPage - 1) * PAGE_SIZE + i + 1}
                     </td>
 
                     <td style={{ padding: "16px 18px" }}>
@@ -520,13 +589,13 @@ export default function BUJKPage() {
                         {b.name}
                       </Link>
                       <span style={{ display: "block", fontSize: "11px", color: "#64748B", marginTop: "2px" }}>
-                        Penanggung Jawab: {b.leader}
+                        PJBU: {b.leader}{b.asosiasi && b.asosiasi !== "-" ? ` • ${b.asosiasi}` : ""}
                       </span>
                     </td>
 
                     <td style={{ padding: "16px 18px" }}>
                       <span style={{ fontWeight: 700, backgroundColor: "#F1F5F9", color: "#334155", padding: "4px 8px", borderRadius: "6px", fontSize: "11px" }}>
-                        {b.type}
+                        {b.type || "-"}
                       </span>
                     </td>
 
@@ -542,8 +611,14 @@ export default function BUJKPage() {
                           padding: "4px 12px",
                           fontSize: "11px",
                           fontWeight: 800,
-                          backgroundColor: b.qualification === "Besar" ? "#EFF6FF" : b.qualification === "Menengah" ? "#FFFBEB" : "#ECFDF5",
-                          color: b.qualification === "Besar" ? "#1E40AF" : b.qualification === "Menengah" ? "#B45309" : "#059669"
+                          backgroundColor:
+                            b.qualification === "Besar" ? "#EFF6FF" :
+                            b.qualification === "Menengah" ? "#FFFBEB" :
+                            b.qualification === "Spesialis" ? "#F5F3FF" : "#ECFDF5",
+                          color:
+                            b.qualification === "Besar" ? "#1E40AF" :
+                            b.qualification === "Menengah" ? "#B45309" :
+                            b.qualification === "Spesialis" ? "#6D28D9" : "#059669"
                         }}
                       >
                         {b.qualification}
@@ -551,13 +626,18 @@ export default function BUJKPage() {
                     </td>
 
                     <td style={{ padding: "16px 18px", color: "#334155", fontWeight: 600 }}>
-                      {b.district}
+                      {b.district && b.district !== "-" ? b.district : (b.address || "-")}
                     </td>
 
                     <td style={{ padding: "16px 18px" }}>
-                      <span style={{ fontWeight: 800, color: "#0F2E5C", backgroundColor: "#EBF2FA", padding: "4px 10px", borderRadius: "8px", fontSize: "12px" }}>
+                      <span style={{ fontWeight: 800, color: "#0F2E5C", backgroundColor: "#EBF2FA", padding: "4px 10px", borderRadius: "8px", fontSize: "12px", display: "inline-block" }}>
                         {b.sbuCount} SBU
                       </span>
+                      {b.sbuTotalCount > b.sbuCount && (
+                        <span style={{ display: "block", fontSize: "10px", color: "#64748B", marginTop: "3px" }}>
+                          dari {b.sbuTotalCount} total SBU
+                        </span>
+                      )}
                     </td>
 
                     <td style={{ padding: "16px 18px" }}>
@@ -604,6 +684,59 @@ export default function BUJKPage() {
             </tbody>
           </table>
         </div>
+
+        {/* Table Pagination Footer */}
+        {!loading && filtered.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 18px", borderTop: "1px solid #E2E8F0", backgroundColor: "#F8FAFC", flexWrap: "wrap", gap: "10px" }}>
+            <span style={{ fontSize: "12px", color: "#64748B", fontWeight: 600 }}>
+              Menampilkan {(safeCurrentPage - 1) * PAGE_SIZE + 1}–{Math.min(safeCurrentPage * PAGE_SIZE, filtered.length)} dari {filtered.length} perusahaan (halaman {safeCurrentPage}/{totalPages})
+            </span>
+            {totalPages > 1 && (
+              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={safeCurrentPage <= 1}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    padding: "6px 10px",
+                    borderRadius: "8px",
+                    border: "1px solid #CBD5E1",
+                    backgroundColor: "#FFFFFF",
+                    color: safeCurrentPage <= 1 ? "#CBD5E1" : "#334155",
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    cursor: safeCurrentPage <= 1 ? "not-allowed" : "pointer"
+                  }}
+                >
+                  <ChevronLeft style={{ width: "14px", height: "14px" }} /> Sebelumnya
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safeCurrentPage >= totalPages}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    padding: "6px 10px",
+                    borderRadius: "8px",
+                    border: "1px solid #CBD5E1",
+                    backgroundColor: "#FFFFFF",
+                    color: safeCurrentPage >= totalPages ? "#CBD5E1" : "#334155",
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    cursor: safeCurrentPage >= totalPages ? "not-allowed" : "pointer"
+                  }}
+                >
+                  Berikutnya <ChevronRight style={{ width: "14px", height: "14px" }} />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Modal Tambah BUJK Baru */}
@@ -662,6 +795,7 @@ export default function BUJKPage() {
               <option value="Kecil">Kecil (K1, K2, K3)</option>
               <option value="Menengah">Menengah (M1, M2)</option>
               <option value="Besar">Besar (B1, B2)</option>
+              <option value="Spesialis">Spesialis</option>
             </select>
           </div>
 
@@ -705,12 +839,11 @@ export default function BUJKPage() {
 
           <div>
             <label style={{ display: "block", fontSize: "12px", fontWeight: 700, color: "#334155", marginBottom: "6px" }}>
-              NPWP Perusahaan *
+              NPWP Perusahaan
             </label>
             <input
               type="text"
-              required
-              placeholder="Format: 01.234.567.8-000.000"
+              placeholder="Format: 01.234.567.8-000.000 (Opsional)"
               value={newBujk.npwp}
               onChange={(e) => setNewBujk({ ...newBujk, npwp: e.target.value })}
               style={{ width: "100%", height: "40px", borderRadius: "8px", border: "1px solid #CBD5E1", padding: "0 12px", fontSize: "13px" }}
@@ -719,14 +852,40 @@ export default function BUJKPage() {
 
           <div>
             <label style={{ display: "block", fontSize: "12px", fontWeight: 700, color: "#334155", marginBottom: "6px" }}>
-              Penanggung Jawab / Direktur *
+              Nama PJBU (Penanggung Jawab) *
             </label>
             <input
               type="text"
               required
-              placeholder="Nama Lengkap Penanggung Jawab"
+              placeholder="Nama Lengkap Penanggung Jawab Badan Usaha"
               value={newBujk.leader}
               onChange={(e) => setNewBujk({ ...newBujk, leader: e.target.value })}
+              style={{ width: "100%", height: "40px", borderRadius: "8px", border: "1px solid #CBD5E1", padding: "0 12px", fontSize: "13px" }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: "12px", fontWeight: 700, color: "#334155", marginBottom: "6px" }}>
+              Nama PJTBU (Penanggung Jawab Teknik)
+            </label>
+            <input
+              type="text"
+              placeholder="Nama PJTBU (Opsional)"
+              value={newBujk.namaPjtbu}
+              onChange={(e) => setNewBujk({ ...newBujk, namaPjtbu: e.target.value })}
+              style={{ width: "100%", height: "40px", borderRadius: "8px", border: "1px solid #CBD5E1", padding: "0 12px", fontSize: "13px" }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: "12px", fontWeight: 700, color: "#334155", marginBottom: "6px" }}>
+              Asosiasi Badan Usaha
+            </label>
+            <input
+              type="text"
+              placeholder="Contoh: GAPENSI, INKINDO (Opsional)"
+              value={newBujk.asosiasi}
+              onChange={(e) => setNewBujk({ ...newBujk, asosiasi: e.target.value })}
               style={{ width: "100%", height: "40px", borderRadius: "8px", border: "1px solid #CBD5E1", padding: "0 12px", fontSize: "13px" }}
             />
           </div>

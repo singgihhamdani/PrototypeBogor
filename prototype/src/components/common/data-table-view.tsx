@@ -1,13 +1,14 @@
 "use client";
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useCallback } from "react";
 import { 
   ChevronUp, ChevronDown, ChevronsUpDown, ChevronLeft, 
   ChevronRight, Download, FileSpreadsheet, FileText, 
-  Printer, Database, Search, Filter, Landmark
+  Printer, Database, Landmark
 } from "lucide-react";
 import { exportToSpreadsheet, exportToCSV, ExportColumn } from "@/lib/export-utils";
 import { SipjakiTemplate } from "@/lib/sipjaki-templates";
 import { useResponsive } from "@/lib/use-responsive";
+import BulkActionBar from "./bulk-action-bar";
 
 export interface ColumnDef<T> {
   key: string;
@@ -33,6 +34,22 @@ export interface DataTableViewProps<T> {
   exportColumns?: ExportColumn[];
   sipjakiTemplate?: SipjakiTemplate;
   hideExport?: boolean;
+  /** Aktifkan kolom checkbox multiple-select */
+  selectable?: boolean;
+  /** Pengambil ID unik per baris (default: row.id) */
+  getRowId?: (row: T, index: number) => string;
+  /** Controlled selection IDs (opsional) */
+  selectedIds?: Set<string>;
+  /** Callback saat seleksi berubah (opsional) */
+  onSelectionChange?: (nextIds: Set<string>) => void;
+  /** Handler cepat hapus massal menggunakan BulkActionBar bawaan */
+  onBulkDelete?: (selectedRows: T[], clearSelection: () => void) => void;
+  /** Label entitas pada BulkActionBar */
+  bulkEntityLabel?: string;
+  /** Aksi tambahan opsional pada BulkActionBar bawaan */
+  bulkExtraActions?: (selectedRows: T[], clearSelection: () => void) => React.ReactNode;
+  /** Render kustom penuh untuk toolbar aksi massal (menggantikan BulkActionBar bawaan) */
+  bulkActionsRender?: (selectedRows: T[], clearSelection: () => void) => React.ReactNode;
 }
 
 export default function DataTableView<T extends object>({
@@ -49,13 +66,31 @@ export default function DataTableView<T extends object>({
   emptyMessage = "Tidak ada data yang sesuai dengan kriteria filter.",
   exportColumns,
   sipjakiTemplate,
-  hideExport = false
+  hideExport = false,
+  selectable = false,
+  getRowId,
+  selectedIds: controlledSelectedIds,
+  onSelectionChange,
+  onBulkDelete,
+  bulkEntityLabel = "data",
+  bulkExtraActions,
+  bulkActionsRender
 }: DataTableViewProps<T>) {
   const { isMobile, isMounted } = useResponsive();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(defaultPageSize);
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
+  const [internalSelectedIds, setInternalSelectedIds] = useState<Set<string>>(new Set());
+
+  const resolveRowId = useCallback(
+    (row: T, index: number): string => {
+      if (getRowId) return getRowId(row, index);
+      const rawId = (row as Record<string, unknown>).id;
+      return rawId !== undefined && rawId !== null ? String(rawId) : String(index);
+    },
+    [getRowId]
+  );
 
   const handleSort = (key: string) => {
     if (sortKey === key) {
@@ -91,9 +126,85 @@ export default function DataTableView<T extends object>({
     });
   }, [data, sortKey, sortOrder]);
 
+  const validRowIds = useMemo(
+    () => sortedData.map((row, idx) => resolveRowId(row, idx)),
+    [sortedData, resolveRowId]
+  );
+
+  const activeSelectedIds = useMemo(() => {
+    if (controlledSelectedIds) return controlledSelectedIds;
+    if (internalSelectedIds.size === 0) return internalSelectedIds;
+    const validSet = new Set(validRowIds);
+    let allValid = true;
+    internalSelectedIds.forEach((id) => {
+      if (!validSet.has(id)) allValid = false;
+    });
+    if (allValid) return internalSelectedIds;
+    const next = new Set<string>();
+    internalSelectedIds.forEach((id) => {
+      if (validSet.has(id)) next.add(id);
+    });
+    return next;
+  }, [controlledSelectedIds, internalSelectedIds, validRowIds]);
+
+  const updateSelection = useCallback(
+    (updater: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+      const next = typeof updater === "function" ? updater(activeSelectedIds) : updater;
+      if (onSelectionChange) {
+        onSelectionChange(next);
+      } else {
+        setInternalSelectedIds(next);
+      }
+    },
+    [activeSelectedIds, onSelectionChange]
+  );
+
   const totalPages = Math.ceil(sortedData.length / pageSize) || 1;
-  const startIndex = (currentPage - 1) * pageSize;
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * pageSize;
   const paginatedData = sortedData.slice(startIndex, startIndex + pageSize);
+
+  const pageRowIds = useMemo(
+    () => paginatedData.map((row, rowIdx) => resolveRowId(row, startIndex + rowIdx)),
+    [paginatedData, resolveRowId, startIndex]
+  );
+
+  const isAllPageSelected =
+    selectable && pageRowIds.length > 0 && pageRowIds.every((id) => activeSelectedIds.has(id));
+  const isSomePageSelected =
+    selectable &&
+    pageRowIds.some((id) => activeSelectedIds.has(id)) &&
+    !isAllPageSelected;
+
+  const selectedRows = useMemo(() => {
+    if (!selectable || activeSelectedIds.size === 0) return [];
+    return sortedData.filter((row, idx) => activeSelectedIds.has(resolveRowId(row, idx)));
+  }, [selectable, activeSelectedIds, sortedData, resolveRowId]);
+
+  const clearSelection = useCallback(() => {
+    updateSelection(new Set());
+  }, [updateSelection]);
+
+  const handleToggleAllPage = (checked: boolean) => {
+    updateSelection((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        pageRowIds.forEach((id) => next.add(id));
+      } else {
+        pageRowIds.forEach((id) => next.delete(id));
+      }
+      return next;
+    });
+  };
+
+  const handleToggleRow = (rowId: string, checked: boolean) => {
+    updateSelection((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(rowId);
+      else next.delete(rowId);
+      return next;
+    });
+  };
 
   const getMappedExportColumns = (): ExportColumn[] => {
     if (exportColumns && exportColumns.length > 0) return exportColumns;
@@ -327,11 +438,49 @@ export default function DataTableView<T extends object>({
         </div>
       )}
 
+      {/* Bulk Action Bar (muncul saat >= 1 baris dipilih) */}
+      {selectable && selectedRows.length > 0 && (
+        bulkActionsRender ? (
+          bulkActionsRender(selectedRows, clearSelection)
+        ) : (
+          <BulkActionBar
+            selectedCount={selectedRows.length}
+            onClearSelection={clearSelection}
+            entityLabel={bulkEntityLabel}
+            onDeleteClick={onBulkDelete ? () => onBulkDelete(selectedRows, clearSelection) : undefined}
+            extraActions={bulkExtraActions ? bulkExtraActions(selectedRows, clearSelection) : undefined}
+          />
+        )
+      )}
+
       {/* Main Table */}
       <div className="custom-touch-scroll" style={{ overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
         <table style={{ width: "100%", borderCollapse: "separate", borderSpacing: "0 6px" }}>
           <thead>
             <tr style={{ backgroundColor: "#F8FAFC" }}>
+              {selectable && (
+                <th
+                  style={{
+                    padding: "12px 10px",
+                    textAlign: "center",
+                    width: "44px",
+                    borderTop: "1px solid #F1F5F9",
+                    borderBottom: "1px solid #F1F5F9"
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label="Pilih semua di halaman ini"
+                    title="Pilih Semua di Halaman Ini"
+                    checked={isAllPageSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = isSomePageSelected;
+                    }}
+                    onChange={(e) => handleToggleAllPage(e.target.checked)}
+                    style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#0F2E5C" }}
+                  />
+                </th>
+              )}
               {columns.map((col) => {
                 const isSorted = sortKey === col.key;
                 return (
@@ -404,7 +553,7 @@ export default function DataTableView<T extends object>({
             {paginatedData.length === 0 ? (
               <tr>
                 <td
-                  colSpan={columns.length + (actionsRender ? 1 : 0)}
+                  colSpan={columns.length + (selectable ? 1 : 0) + (actionsRender ? 1 : 0)}
                   style={{
                     padding: "48px 16px",
                     textAlign: "center",
@@ -423,25 +572,47 @@ export default function DataTableView<T extends object>({
             ) : (
               paginatedData.map((row, rowIdx) => {
                 const globalIdx = startIndex + rowIdx;
+                const rowId = resolveRowId(row, globalIdx);
+                const isRowSelected = selectable && activeSelectedIds.has(rowId);
                 return (
                   <tr
-                    key={rowIdx}
+                    key={rowId}
                     onClick={() => onRowClick && onRowClick(row)}
                     style={{
-                      backgroundColor: "#FFFFFF",
+                      backgroundColor: isRowSelected ? "#EFF6FF" : "#FFFFFF",
                       boxShadow: "0 1px 3px rgba(0,0,0,0.02)",
                       cursor: onRowClick ? "pointer" : "default",
                       transition: "all 0.15s ease"
                     }}
                     onMouseEnter={(e) => {
-                      e.currentTarget.style.backgroundColor = "#F8FAFC";
+                      e.currentTarget.style.backgroundColor = isRowSelected ? "#DBEAFE" : "#F8FAFC";
                       e.currentTarget.style.transform = "scale(1.002)";
                     }}
                     onMouseLeave={(e) => {
-                      e.currentTarget.style.backgroundColor = "#FFFFFF";
+                      e.currentTarget.style.backgroundColor = isRowSelected ? "#EFF6FF" : "#FFFFFF";
                       e.currentTarget.style.transform = "scale(1)";
                     }}
                   >
+                    {selectable && (
+                      <td
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          padding: "12px 10px",
+                          textAlign: "center",
+                          verticalAlign: "middle",
+                          borderTop: "1px solid #F1F5F9",
+                          borderBottom: "1px solid #F1F5F9"
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih baris ${rowId}`}
+                          checked={isRowSelected}
+                          onChange={(e) => handleToggleRow(rowId, e.target.checked)}
+                          style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#0F2E5C" }}
+                        />
+                      </td>
+                    )}
                     {columns.map((col) => {
                       const cellValue = (row as Record<string, unknown>)[col.key];
                       return (
@@ -534,18 +705,18 @@ export default function DataTableView<T extends object>({
         <div style={{ display: "flex", alignItems: "center", justifyContent: isMounted && isMobile ? "center" : "flex-end", flexWrap: "wrap", gap: "4px" }}>
           <button
             type="button"
-            onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-            disabled={currentPage === 1}
+            onClick={() => setCurrentPage(Math.max(safePage - 1, 1))}
+            disabled={safePage === 1}
             style={{
               height: "32px",
               padding: "0 10px",
               borderRadius: "8px",
               border: "1px solid #CBD5E1",
-              backgroundColor: currentPage === 1 ? "#F8FAFC" : "#FFFFFF",
-              color: currentPage === 1 ? "#CBD5E1" : "#0F2E5C",
+              backgroundColor: safePage === 1 ? "#F8FAFC" : "#FFFFFF",
+              color: safePage === 1 ? "#CBD5E1" : "#0F2E5C",
               fontSize: "11px",
               fontWeight: 800,
-              cursor: currentPage === 1 ? "not-allowed" : "pointer",
+              cursor: safePage === 1 ? "not-allowed" : "pointer",
               display: "inline-flex",
               alignItems: "center",
               gap: "4px"
@@ -557,7 +728,7 @@ export default function DataTableView<T extends object>({
 
           {/* Page numbers */}
           {Array.from({ length: totalPages }, (_, i) => i + 1)
-            .filter((p) => p === 1 || p === totalPages || Math.abs(p - currentPage) <= 1)
+            .filter((p) => p === 1 || p === totalPages || Math.abs(p - safePage) <= 1)
             .map((page, idx, arr) => {
               const prev = arr[idx - 1];
               const showEllipsis = prev && page - prev > 1;
@@ -574,8 +745,8 @@ export default function DataTableView<T extends object>({
                       padding: "0 8px",
                       borderRadius: "8px",
                       border: "none",
-                      backgroundColor: currentPage === page ? "#0F2E5C" : "#F1F5F9",
-                      color: currentPage === page ? "#FFFFFF" : "#475569",
+                      backgroundColor: safePage === page ? "#0F2E5C" : "#F1F5F9",
+                      color: safePage === page ? "#FFFFFF" : "#475569",
                       fontSize: "11px",
                       fontWeight: 800,
                       cursor: "pointer"
@@ -589,18 +760,18 @@ export default function DataTableView<T extends object>({
 
           <button
             type="button"
-            onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-            disabled={currentPage === totalPages || sortedData.length === 0}
+            onClick={() => setCurrentPage(Math.min(safePage + 1, totalPages))}
+            disabled={safePage === totalPages || sortedData.length === 0}
             style={{
               height: "32px",
               padding: "0 10px",
               borderRadius: "8px",
               border: "1px solid #CBD5E1",
-              backgroundColor: currentPage === totalPages || sortedData.length === 0 ? "#F8FAFC" : "#FFFFFF",
-              color: currentPage === totalPages || sortedData.length === 0 ? "#CBD5E1" : "#0F2E5C",
+              backgroundColor: safePage === totalPages || sortedData.length === 0 ? "#F8FAFC" : "#FFFFFF",
+              color: safePage === totalPages || sortedData.length === 0 ? "#CBD5E1" : "#0F2E5C",
               fontSize: "11px",
               fontWeight: 800,
-              cursor: currentPage === totalPages || sortedData.length === 0 ? "not-allowed" : "pointer",
+              cursor: safePage === totalPages || sortedData.length === 0 ? "not-allowed" : "pointer",
               display: "inline-flex",
               alignItems: "center",
               gap: "4px"

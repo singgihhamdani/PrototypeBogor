@@ -20,22 +20,26 @@ import BatchImportModal from "@/components/common/batch-import-modal";
 import DocStatusBadge from "@/components/common/doc-status-badge";
 import DocumentUploadMiniModal from "@/components/common/document-upload-mini-modal";
 import DocCompletionBar from "@/components/common/doc-completion-bar";
+import BulkDeleteDialog from "@/components/common/bulk-delete-dialog";
 import { exportToSpreadsheet } from "@/lib/export-utils";
 import { TEMPLATE_PELAKSANAAN, TEMPLATE_PELAKSANAAN_SIMAK2, TEMPLATE_PELAKSANAAN_SIMAK3 } from "@/lib/sipjaki-templates";
 import { logDataActivity } from "@/lib/audit-log";
 import { fetchPaketList, PaketItem } from "@/lib/services/master-data";
 import { 
   fetchPelaksanaanList, createPelaksanaanAudit, 
-  updatePelaksanaan, deletePelaksanaan,
+  updatePelaksanaan, deletePelaksanaan, bulkDeletePelaksanaan,
   updateAuditVerification, batchInsertPelaksanaan, 
   DataSourceStatus, PengawasanSesiInsert 
 } from "@/lib/services/pengawasan-service";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface PelaksanaanViewProps {
   tertibType: TertibType;
 }
 
 export default function PelaksanaanView({ tertibType }: PelaksanaanViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const isSimak2 = tertibType === "tertib-penyelenggaraan";
   const isSimak3 = tertibType === "tertib-pemanfaatan";
@@ -149,6 +153,9 @@ export default function PelaksanaanView({ tertibType }: PelaksanaanViewProps) {
   // Delete Dialog State (Standar SIPJAKI: Fitur Aksi Hapus)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<PelaksanaanRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<PelaksanaanRecord[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const clearBulkSelectionRef = React.useRef<(() => void) | null>(null);
 
   // Verification Dialog States
   const [isVerifyOpen, setIsVerifyOpen] = useState(false);
@@ -443,6 +450,36 @@ export default function PelaksanaanView({ tertibType }: PelaksanaanViewProps) {
     setShowDeleteDialog(false);
     setDeletingRecord(null);
     alert("Data pengawasan berhasil dihapus dari sistem.");
+  };
+
+  // Handler Hapus Massal Data Pengawasan
+  const handleConfirmBulkDelete = async () => {
+    if (bulkDeleteRows.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = bulkDeleteRows.map((r) => r.id);
+      const res = await bulkDeletePelaksanaan(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setData((prev) => prev.filter((r) => !idSet.has(r.id)));
+        logDataActivity({
+          action: "delete",
+          module: `Pengawasan Lapangan SIMAK (${config.shortTitle})`,
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Petugas Pembina Jakon",
+          status: "success",
+          details: `Hapus massal ${ids.length} catatan pengawasan SIMAK`
+        });
+        clearBulkSelectionRef.current?.();
+        setBulkDeleteRows([]);
+        alert(`${ids.length} data pengawasan berhasil dihapus dari sistem.`);
+      } else {
+        alert(res.error || "Gagal menghapus data pengawasan terpilih.");
+      }
+    } finally {
+      setIsBulkDeleting(false);
+    }
   };
 
   // Handle Form Submission Tambah Pengawasan Baru
@@ -2596,6 +2633,12 @@ export default function PelaksanaanView({ tertibType }: PelaksanaanViewProps) {
         exportFileName={isSimak2 ? "pengawasan-simak2-tertib-penyelenggaraan-bogor" : isSimak3 ? "pengawasan-simak3-tertib-pemanfaatan-bogor" : `pengawasan-simak-${tertibType}-bogor`}
         sipjakiTemplate={isSimak2 ? TEMPLATE_PELAKSANAAN_SIMAK2 : isSimak3 ? TEMPLATE_PELAKSANAAN_SIMAK3 : TEMPLATE_PELAKSANAAN}
         exportColumns={(isSimak2 ? TEMPLATE_PELAKSANAAN_SIMAK2 : isSimak3 ? TEMPLATE_PELAKSANAAN_SIMAK3 : TEMPLATE_PELAKSANAAN).columns}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="catatan pengawasan"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="AKSI"
         actionsRender={(row) => (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
@@ -4791,6 +4834,20 @@ export default function PelaksanaanView({ tertibType }: PelaksanaanViewProps) {
           onSave={handleSaveUploadedDoc}
         />
       )}
+
+      {/* Dialog Konfirmasi Hapus Massal Pengawasan */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="catatan pengawasan"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.namaProyek || r.namaBangunan || r.namaObjek,
+          subLabel: `${r.simakCode} • ${r.penyediaJasa || r.namaProdusen || r.badanUsaha || "-"} • ${r.tanggal}`
+        }))}
+      />
 
       {/* Batch Import Modal */}
       <BatchImportModal

@@ -55,11 +55,17 @@ export function isValidNIB(nib: string | number | null | undefined): boolean {
 }
 
 /**
- * Validasi format tanggal YYYY-MM-DD atau DD/MM/YYYY
+ * Validasi format tanggal YYYY-MM-DD, DD/MM/YYYY, atau serial number Excel (>1000)
  */
-export function isValidDate(val: string | null | undefined): boolean {
-  if (!val) return false;
+export function isValidDate(val: string | number | null | undefined): boolean {
+  if (val === null || val === undefined || val === "") return false;
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 1000;
+  }
   const str = String(val).trim();
+  if (/^\d{4,6}(\.\d+)?$/.test(str) && Number(str) > 1000) {
+    return true;
+  }
   // Format YYYY-MM-DD
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
     const d = new Date(str);
@@ -216,7 +222,11 @@ export function validateImportBatch(
       });
 
       // 4. Validasi Format Tanggal
-      const dateKeys = ["startDate", "endDate", "date", "tanggalAudit", "batasWaktu", "sbuExpiry", "tanggal_mulai", "tanggal_selesai"];
+      const dateKeys = [
+        "startDate", "endDate", "date", "tanggalAudit", "batasWaktu",
+        "sbuExpiry", "tanggal_mulai", "tanggal_selesai",
+        "tanggal_ditetapkan", "tanggal_masa_berlaku"
+      ];
       dateKeys.forEach((key) => {
         if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== "") {
           const rawDate = String(row[key]).trim();

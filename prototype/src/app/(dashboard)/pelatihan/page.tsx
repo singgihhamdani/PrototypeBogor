@@ -7,6 +7,7 @@ import {
   Filter, ArrowUpDown, ShieldCheck, Check, Sparkles
 } from "lucide-react";
 import BatchImportModal from "@/components/common/batch-import-modal";
+import { BulkActionBar, BulkDeleteDialog } from "@/components/common";
 import { TEMPLATE_PELATIHAN } from "@/lib/sipjaki-templates";
 import { exportToSpreadsheet } from "@/lib/export-utils";
 import { 
@@ -16,6 +17,7 @@ import {
   batchImportPelatihan, 
   updateParticipant,
   deleteParticipant,
+  bulkDeleteParticipants,
   validateParticipantDpu,
   deletePelatihanAgenda,
   TrainingItem, 
@@ -23,6 +25,9 @@ import {
   DataSourceStatus,
   JenjangPP14
 } from "@/lib/services/pelatihan-service";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 const JENJANG_PP14_OPTIONS: JenjangPP14[] = [
   "Jenjang 1",
@@ -43,6 +48,8 @@ const JENJANG_PP14_LABELS: Record<JenjangPP14, string> = {
 };
 
 export default function PelatihanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "training");
   const [trainings, setTrainings] = useState<TrainingItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [dbStatus, setDbStatus] = useState<DataSourceStatus>({
@@ -87,6 +94,8 @@ export default function PelatihanPage() {
     nik: string;
     name: string;
   } | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
 
   // Action status feedback
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -201,6 +210,16 @@ export default function PelatihanPage() {
       });
   }, [trainings, search, filterCategory, filterJenjang, filterStatus, filterCert, sortBy]);
 
+  const tkkRowIds = useMemo(
+    () => allTkk.map((t) => `${t.agendaId}::${t.nik}`),
+    [allTkk]
+  );
+  const tkkSelection = useTableSelection(tkkRowIds);
+  const selectedTkkList = useMemo(
+    () => allTkk.filter((t) => tkkSelection.isSelected(`${t.agendaId}::${t.nik}`)),
+    [allTkk, tkkSelection]
+  );
+
   const handleCreateTraining = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTraining.title.trim()) {
@@ -314,12 +333,75 @@ export default function PelatihanPage() {
     if (!deletingParticipant) return;
     const res = await deleteParticipant(deletingParticipant.agendaId, deletingParticipant.nik);
     if (res.success) {
+      setTrainings((prev) =>
+        prev.map((t) => {
+          if (deletingParticipant.agendaId && t.id !== deletingParticipant.agendaId) return t;
+          const nextParticipants = (t.participants || []).filter((p) => p.nik !== deletingParticipant.nik);
+          return {
+            ...t,
+            participants: nextParticipants,
+            registered: nextParticipants.length,
+            passed: nextParticipants.filter((p) => p.status === "Lulus").length
+          };
+        })
+      );
+      logDataActivity({
+        action: "delete",
+        module: "Database TKK Pelatihan",
+        format: "db",
+        recordCount: 1,
+        user: user?.name || "Admin Pelatihan",
+        status: "success",
+        details: `Menghapus peserta ${deletingParticipant.name} (NIK: ${deletingParticipant.nik})`
+      });
       triggerNotice(`Data peserta ${deletingParticipant.name} berhasil dihapus dari database.`);
       setDeleteConfirmOpen(false);
       setDeletingParticipant(null);
-      loadData();
     } else {
       alert(`Gagal menghapus data: ${res.error}`);
+    }
+  };
+
+  // Execute Bulk Delete Peserta TKK
+  const handleConfirmBulkDelete = async () => {
+    if (selectedTkkList.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const targets = selectedTkkList.map((t) => ({ agendaId: t.agendaId, nik: t.nik }));
+      const res = await bulkDeleteParticipants(targets);
+      if (res.success) {
+        const targetKeys = new Set(targets.map((t) => `${t.agendaId}::${t.nik}`));
+        setTrainings((prev) =>
+          prev.map((t) => {
+            const nextParticipants = (t.participants || []).filter(
+              (p) => !targetKeys.has(`${t.id}::${p.nik}`)
+            );
+            if (nextParticipants.length === (t.participants || []).length) return t;
+            return {
+              ...t,
+              participants: nextParticipants,
+              registered: nextParticipants.length,
+              passed: nextParticipants.filter((p) => p.status === "Lulus").length
+            };
+          })
+        );
+        logDataActivity({
+          action: "delete",
+          module: "Database TKK Pelatihan",
+          format: "db",
+          recordCount: targets.length,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Hapus massal ${targets.length} peserta TKK`
+        });
+        triggerNotice(`${targets.length} data peserta TKK berhasil dihapus dari database.`);
+        tkkSelection.clearSelection();
+        setBulkDeleteOpen(false);
+      } else {
+        alert(`Gagal menghapus data terpilih: ${res.error}`);
+      }
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -884,10 +966,36 @@ export default function PelatihanPage() {
 
           {/* Table Container 9 Kolom Standar */}
           <div style={{ borderRadius: "18px", border: "1px solid #E2E8F0", backgroundColor: "#FFFFFF", overflow: "hidden", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>
+            {allowBulkDelete && tkkSelection.selectedCount > 0 && (
+              <div style={{ padding: "12px 16px", borderBottom: "1px solid #E2E8F0", backgroundColor: "#F8FAFC" }}>
+                <BulkActionBar
+                  selectedCount={tkkSelection.selectedCount}
+                  onClearSelection={tkkSelection.clearSelection}
+                  entityLabel="peserta TKK"
+                  disabled={isBulkDeleting}
+                  onDeleteClick={() => setBulkDeleteOpen(true)}
+                />
+              </div>
+            )}
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
                 <thead>
                   <tr style={{ backgroundColor: "#0F2E5C", color: "#FFFFFF", borderBottom: "3px solid #FFC000", textAlign: "left" }}>
+                    {allowBulkDelete && (
+                      <th style={{ padding: "14px 10px", textAlign: "center", width: "44px" }}>
+                        <input
+                          type="checkbox"
+                          aria-label="Pilih semua peserta TKK"
+                          title="Pilih Semua"
+                          checked={tkkSelection.isAllPageSelected(tkkRowIds)}
+                          ref={(el) => {
+                            if (el) el.indeterminate = tkkSelection.isSomePageSelected(tkkRowIds);
+                          }}
+                          onChange={(e) => tkkSelection.togglePage(tkkRowIds, e.target.checked)}
+                          style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#FFC000" }}
+                        />
+                      </th>
+                    )}
                     <th style={{ padding: "14px 14px", fontWeight: 800, fontSize: "11px", letterSpacing: "0.5px", width: "40px", textAlign: "center" }}>NO</th>
                     <th style={{ padding: "14px 16px", fontWeight: 800, fontSize: "11px", letterSpacing: "0.5px" }}>NAMA & NIK</th>
                     <th style={{ padding: "14px 16px", fontWeight: 800, fontSize: "11px", letterSpacing: "0.5px" }}>BADAN USAHA / BUJK</th>
@@ -903,20 +1011,34 @@ export default function PelatihanPage() {
                 <tbody>
                   {allTkk.length === 0 ? (
                     <tr>
-                      <td colSpan={9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
+                      <td colSpan={allowBulkDelete ? 10 : 9} style={{ padding: "36px", textAlign: "center", color: "#64748B" }}>
                         Tidak ada data tenaga kerja konstruksi yang sesuai dengan kriteria filter.
                       </td>
                     </tr>
                   ) : (
-                    allTkk.map((tkk, idx) => (
+                    allTkk.map((tkk, idx) => {
+                      const tkkKey = `${tkk.agendaId}::${tkk.nik}`;
+                      const isRowSelected = allowBulkDelete && tkkSelection.isSelected(tkkKey);
+                      return (
                       <tr 
-                        key={tkk.nik || idx} 
+                        key={tkkKey || idx} 
                         style={{ 
                           borderBottom: "1px solid #F1F5F9", 
-                          backgroundColor: idx === 0 ? "#F8FAFC" : "transparent",
+                          backgroundColor: isRowSelected ? "#EFF6FF" : idx === 0 ? "#F8FAFC" : "transparent",
                           transition: "background-color 0.15s ease" 
                         }}
                       >
+                        {allowBulkDelete && (
+                          <td style={{ padding: "14px 10px", textAlign: "center" }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Pilih peserta ${tkk.name}`}
+                              checked={isRowSelected}
+                              onChange={(e) => tkkSelection.toggleRow(tkkKey, e.target.checked)}
+                              style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#0F2E5C" }}
+                            />
+                          </td>
+                        )}
                         {/* 1. NO */}
                         <td style={{ padding: "14px 14px", textAlign: "center", fontWeight: 700, color: "#64748B" }}>
                           {idx + 1}
@@ -1111,7 +1233,8 @@ export default function PelatihanPage() {
                           </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1717,6 +1840,20 @@ export default function PelatihanPage() {
           </div>
         </div>
       )}
+
+      {/* Dialog Konfirmasi Hapus Massal Peserta TKK */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteOpen}
+        onClose={() => setBulkDeleteOpen(false)}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="peserta TKK"
+        items={selectedTkkList.map((t) => ({
+          id: `${t.agendaId}::${t.nik}`,
+          label: t.name,
+          subLabel: `NIK: ${t.nik} • ${t.bujk || "-"} • ${t.trainingTitle}`
+        }))}
+      />
 
       {/* Batch Import Modal Pelatihan */}
       <BatchImportModal

@@ -421,6 +421,30 @@ export async function deletePelaksanaan(id: string): Promise<{ success: boolean;
   return { success: true };
 }
 
+export async function bulkDeletePelaksanaan(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client.from("pengawasan_sesi") as any)
+          .delete()
+          .in("id", ids);
+
+        if (error) throw error;
+        return { success: true, count: ids.length };
+      }
+    } catch (err: any) {
+      console.error("Gagal bulk hapus pengawasan_sesi di Supabase:", err);
+      return { success: false, count: 0, error: err.message };
+    }
+  }
+  return { success: true, count: ids.length };
+}
+
 export async function updateAuditVerification(
   id: string, 
   status: "Terverifikasi" | "Ditolak" | "Draft" | "Menunggu Verifikasi"

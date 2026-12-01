@@ -457,7 +457,7 @@ export const TEMPLATE_BUJK: SipjakiTemplate = {
   sheetName: "DATA BUJK",
   enumValidation: {
     type: ["PT", "CV", "Firma", "Koperasi", "Perorangan"],
-    qualification: ["Kecil", "Menengah", "Besar"],
+    qualification: ["Kecil", "Menengah", "Besar", "Spesialis", "K", "M", "B"],
     status: ["Aktif", "Menunggu Verifikasi", "Masa Tenggang", "Dibekukan"]
   },
   columns: [

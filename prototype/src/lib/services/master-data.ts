@@ -5,9 +5,25 @@ import projectsFallback from "@/data/projects.json";
 
 export type BUJKItem = Database["public"]["Tables"]["bujk"]["Row"];
 export type BUJKInsert = Database["public"]["Tables"]["bujk"]["Insert"];
+export type BUJKSbuItem = Database["public"]["Tables"]["bujk_sbu"]["Row"];
+export type BUJKSbuInsert = Database["public"]["Tables"]["bujk_sbu"]["Insert"];
 export type PaketItem = Database["public"]["Tables"]["paket_pekerjaan"]["Row"];
 export type PaketInsert = Database["public"]["Tables"]["paket_pekerjaan"]["Insert"];
 export type TKKItem = Database["public"]["Tables"]["tkk"]["Row"];
+
+export interface BUJKWithStats extends BUJKItem {
+  sbu_aktif_count: number;
+  sbu_total_count: number;
+  asosiasi_list?: string[];
+}
+
+export interface BUJKMasterDetailImportResult {
+  success: boolean;
+  companyCount: number;
+  sbuInsertedCount: number;
+  sbuSkippedDuplicateCount: number;
+  error?: string;
+}
 
 export interface DataSourceStatus {
   source: "supabase" | "fallback";
@@ -15,39 +31,58 @@ export interface DataSourceStatus {
 }
 
 // =============================================================================
-// 1. BUJK DATA SERVICES
+// 1. BUJK & BUJK_SBU DATA SERVICES
 // =============================================================================
 
-export async function fetchBUJKList(): Promise<{ data: BUJKItem[]; status: DataSourceStatus }> {
-  if (isSupabaseConfigured()) {
-    try {
-      const client = createClient();
-      if (client) {
-        const { data, error } = await client
-          .from("bujk")
-          .select("*")
-          .order("id", { ascending: true });
+const LOCAL_BUJK_CACHE_KEY = "ciptabintar_bujk_master_v1";
+const LOCAL_BUJK_SBU_CACHE_KEY = "ciptabintar_bujk_sbu_v1";
 
-        if (!error && data && data.length > 0) {
-          return {
-            data,
-            status: { source: "supabase", message: "Live PostgreSQL Database" }
-          };
-        }
-      }
-    } catch (err) {
-      console.warn("Gagal terhubung ke Supabase bujk, menggunakan data fallback:", err);
-    }
-  }
+let memoryBujkCache: BUJKItem[] | null = null;
+let memoryBujkSbuCache: BUJKSbuItem[] | null = null;
 
-  // Fallback ke local JSON jika Supabase belum diisi atau error
-  const mappedFallback: BUJKItem[] = bujkFallback.map((b) => ({
+export function getTodayISODate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function isSbuActive(tanggalMasaBerlaku?: string | null, refDate: string = getTodayISODate()): boolean {
+  if (!tanggalMasaBerlaku) return false;
+  const clean = String(tanggalMasaBerlaku).trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return false;
+  return clean >= refDate;
+}
+
+export function buildSbuDedupKey(row: {
+  nib?: string | null;
+  nomor_registrasi?: string | null;
+  kbli?: string | null;
+  judul_kbli?: string | null;
+  kode_subklasifikasi?: string | null;
+}): string {
+  return [
+    String(row.nib ?? "").trim(),
+    String(row.nomor_registrasi ?? "").trim(),
+    String(row.kbli ?? "").trim(),
+    String(row.judul_kbli ?? "").trim(),
+    String(row.kode_subklasifikasi ?? "").trim()
+  ].join("||");
+}
+
+function mapJsonToBUJKItem(b: (typeof bujkFallback)[number]): BUJKItem {
+  const nowIso = new Date().toISOString();
+  return {
     id: b.id,
     nama_badan_usaha: b.name,
     bentuk_usaha: (b.type as any) || "PT",
     nib: b.nib,
     npwp: b.npwp,
     penanggung_jawab: b.leader,
+    nama_pjbu: b.leader,
+    nama_pjtbu: b.leader,
+    asosiasi: "GAPENSI",
     kualifikasi: (b.qualification as any) || "Kecil",
     kecamatan: b.district,
     kode_kecamatan: b.districtId,
@@ -59,14 +94,293 @@ export async function fetchBUJKList(): Promise<{ data: BUJKItem[]; status: DataS
     status_verifikasi: (b.status as any) || "Aktif",
     proyek_aktif_count: b.projectsActive,
     dokumen_legalitas_url: null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
-  }));
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+}
+
+function readOfflineBujkMaster(): BUJKItem[] {
+  if (memoryBujkCache) return memoryBujkCache;
+
+  const baseMap = new Map<string, BUJKItem>();
+  bujkFallback.forEach((b) => {
+    const item = mapJsonToBUJKItem(b);
+    baseMap.set(item.nib.trim(), item);
+  });
+
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_BUJK_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as BUJKItem[];
+        if (Array.isArray(parsed)) {
+          parsed.forEach((item) => {
+            if (item?.nib) baseMap.set(item.nib.trim(), item);
+          });
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  memoryBujkCache = Array.from(baseMap.values());
+  return memoryBujkCache;
+}
+
+function writeOfflineBujkMaster(items: BUJKItem[]) {
+  memoryBujkCache = items;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(LOCAL_BUJK_CACHE_KEY, JSON.stringify(items));
+    } catch {
+      // Tetap gunakan memoryBujkCache jika kapasitas localStorage penuh
+    }
+  }
+}
+
+function buildSeedSbuForFallbackBujk(item: BUJKItem): BUJKSbuItem[] {
+  const count = Math.max(1, Number(item.jumlah_sbu) || 1);
+  const qualCode =
+    item.kualifikasi === "Besar" ? "B" :
+    item.kualifikasi === "Menengah" ? "M" :
+    item.kualifikasi === "Spesialis" ? "Spesialis" : "K";
+  const samples = [
+    { kbli: "41016", judul: "Konstruksi Gedung Pendidikan", kode: "BG006", sub: "Konstruksi Gedung Pendidikan" },
+    { kbli: "42101", judul: "Konstruksi Bangunan Sipil Jalan", kode: "BS001", sub: "Konstruksi Bangunan Sipil Jalan" },
+    { kbli: "71101", judul: "Aktivitas Arsitektur", kode: "AR001", sub: "Jasa Arsitektural Bangunan Gedung Hunian dan Non Hunian" },
+    { kbli: "71102", judul: "Aktivitas Keinsinyuran Dan Konsultasi Teknis Ybdi", kode: "RK001", sub: "Jasa Rekayasa Konstruksi Bangunan Gedung Hunian dan Non Hunian" },
+    { kbli: "42201", judul: "Konstruksi Jaringan Irigasi Dan Drainase", kode: "BS004", sub: "Konstruksi Jaringan Irigasi dan Drainase" }
+  ];
+  const nowIso = new Date().toISOString();
+  const expiry = item.tanggal_kedaluwarsa_sbu || "2027-12-31";
+  const rows: BUJKSbuItem[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const ref = samples[i % samples.length];
+    rows.push({
+      id: `seed-sbu-${item.id}-${i + 1}`,
+      bujk_id: item.id,
+      nib: item.nib,
+      kbli: ref.kbli,
+      judul_kbli: ref.judul,
+      nomor_registrasi: `F.1.01.${ref.kode.slice(0, 2)}.${qualCode}.01.2025.${String(1000 + i).padStart(7, "0")}`,
+      kode_subklasifikasi: ref.kode,
+      subklasifikasi: ref.sub,
+      kualifikasi: qualCode,
+      sifat: qualCode === "Spesialis" ? "Spesialis" : "Umum",
+      asosiasi: item.asosiasi || "GAPENSI",
+      nama_pjtbu: item.nama_pjtbu || item.penanggung_jawab || "-",
+      nama_pjskbu: item.penanggung_jawab || "-",
+      nama_pjskbu_2: null,
+      tanggal_ditetapkan: "2025-03-01",
+      tanggal_masa_berlaku: expiry,
+      created_at: nowIso,
+      updated_at: nowIso
+    });
+  }
+
+  return rows;
+}
+
+function readOfflineBujkSbu(): BUJKSbuItem[] {
+  if (memoryBujkSbuCache) return memoryBujkSbuCache;
+
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_BUJK_SBU_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as BUJKSbuItem[];
+        if (Array.isArray(parsed)) {
+          memoryBujkSbuCache = parsed;
+          return memoryBujkSbuCache;
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  memoryBujkSbuCache = [];
+  return memoryBujkSbuCache;
+}
+
+function writeOfflineBujkSbu(items: BUJKSbuItem[]) {
+  memoryBujkSbuCache = items;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(LOCAL_BUJK_SBU_CACHE_KEY, JSON.stringify(items));
+    } catch {
+      // Tetap gunakan memoryBujkSbuCache jika kapasitas localStorage penuh
+    }
+  }
+}
+
+async function fetchAllPaginated<T>(
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  pageSize: number = 1000
+): Promise<{ data: T[]; error: any }> {
+  const allRows: T[] = [];
+  let from = 0;
+
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await fetchPage(from, to);
+    if (error) {
+      return { data: allRows, error };
+    }
+    const batch = data || [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+    from += pageSize;
+  }
+
+  return { data: allRows, error: null };
+}
+
+function attachSbuStatsToBujkList(
+  bujkRows: BUJKItem[],
+  sbuRows: Array<{ bujk_id: string; nib: string; tanggal_masa_berlaku: string | null; asosiasi?: string | null }>,
+  useExistingJumlahWhenEmpty: boolean
+): BUJKWithStats[] {
+  const today = getTodayISODate();
+  const statsByBujkId = new Map<string, { aktif: number; total: number; asosiasiSet: Set<string> }>();
+
+  for (const s of sbuRows) {
+    const key = s.bujk_id;
+    let entry = statsByBujkId.get(key);
+    if (!entry) {
+      entry = { aktif: 0, total: 0, asosiasiSet: new Set() };
+      statsByBujkId.set(key, entry);
+    }
+    entry.total += 1;
+    if (isSbuActive(s.tanggal_masa_berlaku, today)) {
+      entry.aktif += 1;
+    }
+    const cleanAsosiasi = String(s.asosiasi ?? "").trim();
+    if (cleanAsosiasi) entry.asosiasiSet.add(cleanAsosiasi);
+  }
+
+  return bujkRows.map((b) => {
+    const st = statsByBujkId.get(b.id);
+    if (!st && useExistingJumlahWhenEmpty) {
+      return {
+        ...b,
+        sbu_aktif_count: Number(b.jumlah_sbu) || 0,
+        sbu_total_count: Number(b.jumlah_sbu) || 0,
+        asosiasi_list: b.asosiasi ? [b.asosiasi] : []
+      };
+    }
+
+    const aktifCount = st ? st.aktif : 0;
+    const totalCount = st ? st.total : 0;
+    const asosiasiList = st && st.asosiasiSet.size > 0
+      ? Array.from(st.asosiasiSet)
+      : (b.asosiasi ? [b.asosiasi] : []);
+
+    return {
+      ...b,
+      jumlah_sbu: st ? aktifCount : (useExistingJumlahWhenEmpty ? (Number(b.jumlah_sbu) || 0) : 0),
+      sbu_aktif_count: st ? aktifCount : (useExistingJumlahWhenEmpty ? (Number(b.jumlah_sbu) || 0) : 0),
+      sbu_total_count: st ? totalCount : (useExistingJumlahWhenEmpty ? (Number(b.jumlah_sbu) || 0) : 0),
+      asosiasi_list: asosiasiList
+    };
+  });
+}
+
+export async function fetchBUJKList(): Promise<{ data: BUJKWithStats[]; status: DataSourceStatus }> {
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const bujkRes = await fetchAllPaginated<BUJKItem>((from, to) =>
+          client.from("bujk").select("*").order("nama_badan_usaha", { ascending: true }).range(from, to)
+        );
+
+        if (!bujkRes.error && bujkRes.data && bujkRes.data.length > 0) {
+          const sbuRes = await fetchAllPaginated<{ bujk_id: string; nib: string; tanggal_masa_berlaku: string | null; asosiasi: string | null }>((from, to) =>
+            (client.from("bujk_sbu") as any)
+              .select("bujk_id, nib, tanggal_masa_berlaku, asosiasi")
+              .range(from, to)
+          );
+
+          const hasSbuTable = !sbuRes.error;
+          const enriched = attachSbuStatsToBujkList(
+            bujkRes.data,
+            hasSbuTable ? sbuRes.data : [],
+            !hasSbuTable || sbuRes.data.length === 0
+          );
+
+          return {
+            data: enriched,
+            status: { source: "supabase", message: "Live PostgreSQL Database" }
+          };
+        }
+      }
+    } catch (err) {
+      console.warn("Gagal terhubung ke Supabase bujk, menggunakan data fallback:", err);
+    }
+  }
+
+  const offlineMaster = readOfflineBujkMaster();
+  const offlineSbu = readOfflineBujkSbu();
+  const enrichedFallback = attachSbuStatsToBujkList(offlineMaster, offlineSbu, true);
 
   return {
-    data: mappedFallback,
+    data: enrichedFallback,
     status: { source: "fallback", message: "Data Cadangan Lokal (Offline/Fallback Mode)" }
   };
+}
+
+export async function fetchBUJKSbuList(bujkId: string, nib?: string): Promise<BUJKSbuItem[]> {
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const res = await fetchAllPaginated<BUJKSbuItem>((from, to) => {
+          let q = (client.from("bujk_sbu") as any).select("*");
+          if (bujkId && nib) {
+            q = q.or(`bujk_id.eq.${bujkId},nib.eq.${nib.trim()}`);
+          } else if (nib) {
+            q = q.eq("nib", nib.trim());
+          } else {
+            q = q.eq("bujk_id", bujkId);
+          }
+          return q
+            .order("tanggal_masa_berlaku", { ascending: false, nullsFirst: false })
+            .order("kbli", { ascending: true })
+            .order("kode_subklasifikasi", { ascending: true })
+            .range(from, to);
+        });
+
+        if (!res.error) {
+          return res.data;
+        }
+      }
+    } catch (err) {
+      console.warn("Gagal memuat bujk_sbu dari Supabase, menggunakan fallback:", err);
+    }
+  }
+
+  const cleanNib = (nib || "").trim();
+  const offlineSbu = readOfflineBujkSbu().filter(
+    (s) => s.bujk_id === bujkId || (cleanNib && s.nib.trim() === cleanNib)
+  );
+  if (offlineSbu.length > 0) {
+    return offlineSbu.sort((a, b) =>
+      String(b.tanggal_masa_berlaku || "").localeCompare(String(a.tanggal_masa_berlaku || ""))
+    );
+  }
+
+  // Fallback SBU deterministik untuk data bawaan bujk.json (B001-B010) jika belum ada data impor
+  const seedMaster = bujkFallback.find((b) => b.id === bujkId || (cleanNib && b.nib.trim() === cleanNib));
+  if (seedMaster) {
+    return buildSeedSbuForFallbackBujk(mapJsonToBUJKItem(seedMaster));
+  }
+
+  return [];
 }
 
 export async function checkNIBExists(
@@ -99,20 +413,39 @@ export async function checkNIBExists(
     }
   }
 
-  // Fallback pengecekan lokal
-  const found = bujkFallback.find(
+  const found = readOfflineBujkMaster().find(
     (b) => b.nib.trim() === cleanNib && (!currentId || b.id !== currentId)
   );
 
   if (found) {
     return {
       exists: true,
-      bujkName: found.name,
+      bujkName: found.nama_badan_usaha,
       id: found.id
     };
   }
 
   return { exists: false };
+}
+
+function isSchemaMissingError(err: any): boolean {
+  const msg = String(err?.message || "").toLowerCase();
+  return err?.code === "PGRST204" || err?.code === "42703" || err?.code === "42P01" || msg.includes("column") || msg.includes("schema cache");
+}
+
+function stripExtendedBujkColumns(row: BUJKInsert): Record<string, unknown> {
+  const clone: Record<string, unknown> = {
+    ...row,
+    npwp: row.npwp || "-",
+    kecamatan: row.kecamatan || "Kabupaten Bogor",
+    bentuk_usaha: row.bentuk_usaha || "PT",
+    penanggung_jawab: row.penanggung_jawab || "-",
+    alamat: row.alamat || "-"
+  };
+  delete clone.asosiasi;
+  delete clone.nama_pjbu;
+  delete clone.nama_pjtbu;
+  return clone;
 }
 
 export async function createBUJK(item: BUJKInsert): Promise<{ success: boolean; data?: BUJKItem; error?: string }> {
@@ -125,14 +458,29 @@ export async function createBUJK(item: BUJKInsert): Promise<{ success: boolean; 
     };
   }
 
+  const normalizedItem: BUJKInsert = {
+    ...item,
+    nama_pjbu: item.nama_pjbu ?? item.penanggung_jawab ?? null,
+    penanggung_jawab: item.penanggung_jawab ?? item.nama_pjbu ?? null
+  };
+
   if (isSupabaseConfigured()) {
     try {
       const client = createClient();
       if (client) {
-        const { data, error } = await (client.from("bujk") as any)
-          .insert(item)
+        let { data, error } = await (client.from("bujk") as any)
+          .insert(normalizedItem)
           .select()
           .single();
+
+        if (error && isSchemaMissingError(error)) {
+          const retry = await (client.from("bujk") as any)
+            .insert(stripExtendedBujkColumns(normalizedItem))
+            .select()
+            .single();
+          data = retry.data;
+          error = retry.error;
+        }
 
         if (error) throw error;
         return { success: true, data };
@@ -143,39 +491,56 @@ export async function createBUJK(item: BUJKInsert): Promise<{ success: boolean; 
     }
   }
 
-  // In-memory fallback response
+  const nowIso = new Date().toISOString();
+  const created: BUJKItem = {
+    id: normalizedItem.id,
+    nama_badan_usaha: normalizedItem.nama_badan_usaha,
+    bentuk_usaha: normalizedItem.bentuk_usaha ?? "PT",
+    nib: normalizedItem.nib,
+    npwp: normalizedItem.npwp ?? null,
+    penanggung_jawab: normalizedItem.penanggung_jawab ?? null,
+    nama_pjbu: normalizedItem.nama_pjbu ?? null,
+    nama_pjtbu: normalizedItem.nama_pjtbu ?? null,
+    asosiasi: normalizedItem.asosiasi ?? null,
+    kualifikasi: normalizedItem.kualifikasi,
+    kecamatan: normalizedItem.kecamatan ?? null,
+    kode_kecamatan: normalizedItem.kode_kecamatan ?? null,
+    alamat: normalizedItem.alamat ?? null,
+    telepon: normalizedItem.telepon ?? null,
+    email: normalizedItem.email ?? null,
+    jumlah_sbu: normalizedItem.jumlah_sbu ?? 0,
+    tanggal_kedaluwarsa_sbu: normalizedItem.tanggal_kedaluwarsa_sbu ?? null,
+    status_verifikasi: normalizedItem.status_verifikasi ?? "Aktif",
+    proyek_aktif_count: normalizedItem.proyek_aktif_count ?? 0,
+    dokumen_legalitas_url: normalizedItem.dokumen_legalitas_url ?? null,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+
+  const existing = readOfflineBujkMaster();
+  writeOfflineBujkMaster([...existing, created]);
+
   return {
     success: true,
-    data: {
-      ...item,
-      bentuk_usaha: item.bentuk_usaha || "PT",
-      kode_kecamatan: item.kode_kecamatan || null,
-      telepon: item.telepon || null,
-      email: item.email || null,
-      jumlah_sbu: item.jumlah_sbu || 1,
-      tanggal_kedaluwarsa_sbu: item.tanggal_kedaluwarsa_sbu || null,
-      status_verifikasi: item.status_verifikasi || "Aktif",
-      proyek_aktif_count: item.proyek_aktif_count || 0,
-      dokumen_legalitas_url: item.dokumen_legalitas_url || null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }
+    data: created
   };
 }
 
-export async function fetchBUJKById(id: string): Promise<BUJKItem | null> {
+export async function fetchBUJKById(id: string): Promise<BUJKWithStats | null> {
   if (isSupabaseConfigured()) {
     try {
       const client = createClient();
       if (client) {
-        const { data, error } = await client
-          .from("bujk")
+        const { data, error } = await (client.from("bujk") as any)
           .select("*")
           .eq("id", id)
           .maybeSingle();
 
         if (!error && data) {
-          return data;
+          const row = data as BUJKItem;
+          const sbuList = await fetchBUJKSbuList(row.id, row.nib);
+          const enriched = attachSbuStatsToBujkList([row], sbuList, sbuList.length === 0);
+          return enriched[0];
         }
       }
     } catch (err) {
@@ -183,29 +548,11 @@ export async function fetchBUJKById(id: string): Promise<BUJKItem | null> {
     }
   }
 
-  const found = bujkFallback.find((b) => b.id === id);
+  const found = readOfflineBujkMaster().find((b) => b.id === id);
   if (!found) return null;
-  return {
-    id: found.id,
-    nama_badan_usaha: found.name,
-    bentuk_usaha: (found.type as any) || "PT",
-    nib: found.nib,
-    npwp: found.npwp,
-    penanggung_jawab: found.leader,
-    kualifikasi: (found.qualification as any) || "Kecil",
-    kecamatan: found.district,
-    kode_kecamatan: found.districtId,
-    alamat: found.address,
-    telepon: found.phone,
-    email: found.email,
-    jumlah_sbu: found.sbuCount,
-    tanggal_kedaluwarsa_sbu: found.sbuExpiry,
-    status_verifikasi: (found.status as any) || "Aktif",
-    proyek_aktif_count: found.projectsActive,
-    dokumen_legalitas_url: null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
-  };
+  const offlineSbu = readOfflineBujkSbu().filter((s) => s.bujk_id === found.id || s.nib.trim() === found.nib.trim());
+  const enriched = attachSbuStatsToBujkList([found], offlineSbu, offlineSbu.length === 0);
+  return enriched[0];
 }
 
 export async function batchInsertBUJK(items: BUJKInsert[]): Promise<{ success: boolean; count: number; error?: string }> {
@@ -213,12 +560,18 @@ export async function batchInsertBUJK(items: BUJKInsert[]): Promise<{ success: b
     try {
       const client = createClient();
       if (client) {
-        const { data, error } = await (client.from("bujk") as any)
-          .upsert(items, { onConflict: "id" })
-          .select();
+        let total = 0;
+        const chunkSize = 300;
+        for (let i = 0; i < items.length; i += chunkSize) {
+          const chunk = items.slice(i, i + chunkSize);
+          const { data, error } = await (client.from("bujk") as any)
+            .upsert(chunk, { onConflict: "id" })
+            .select("id");
 
-        if (error) throw error;
-        return { success: true, count: data?.length || items.length };
+          if (error) throw error;
+          total += data?.length || chunk.length;
+        }
+        return { success: true, count: total };
       }
     } catch (err: any) {
       console.error("Batch insert error on Supabase:", err);
@@ -226,7 +579,291 @@ export async function batchInsertBUJK(items: BUJKInsert[]): Promise<{ success: b
     }
   }
 
+  const map = new Map<string, BUJKItem>();
+  readOfflineBujkMaster().forEach((m) => map.set(m.nib.trim(), m));
+  const nowIso = new Date().toISOString();
+  items.forEach((it) => {
+    const cleanNib = it.nib.trim();
+    const prev = map.get(cleanNib);
+    map.set(cleanNib, {
+      id: prev?.id || it.id,
+      nama_badan_usaha: it.nama_badan_usaha,
+      bentuk_usaha: it.bentuk_usaha ?? prev?.bentuk_usaha ?? "PT",
+      nib: cleanNib,
+      npwp: it.npwp ?? prev?.npwp ?? null,
+      penanggung_jawab: it.penanggung_jawab ?? it.nama_pjbu ?? prev?.penanggung_jawab ?? null,
+      nama_pjbu: it.nama_pjbu ?? it.penanggung_jawab ?? prev?.nama_pjbu ?? null,
+      nama_pjtbu: it.nama_pjtbu ?? prev?.nama_pjtbu ?? null,
+      asosiasi: it.asosiasi ?? prev?.asosiasi ?? null,
+      kualifikasi: it.kualifikasi,
+      kecamatan: it.kecamatan ?? prev?.kecamatan ?? null,
+      kode_kecamatan: it.kode_kecamatan ?? prev?.kode_kecamatan ?? null,
+      alamat: it.alamat ?? prev?.alamat ?? null,
+      telepon: it.telepon ?? prev?.telepon ?? null,
+      email: it.email ?? prev?.email ?? null,
+      jumlah_sbu: it.jumlah_sbu ?? prev?.jumlah_sbu ?? 1,
+      tanggal_kedaluwarsa_sbu: it.tanggal_kedaluwarsa_sbu ?? prev?.tanggal_kedaluwarsa_sbu ?? null,
+      status_verifikasi: it.status_verifikasi ?? prev?.status_verifikasi ?? "Aktif",
+      proyek_aktif_count: it.proyek_aktif_count ?? prev?.proyek_aktif_count ?? 0,
+      dokumen_legalitas_url: it.dokumen_legalitas_url ?? prev?.dokumen_legalitas_url ?? null,
+      created_at: prev?.created_at || nowIso,
+      updated_at: nowIso
+    });
+  });
+  writeOfflineBujkMaster(Array.from(map.values()));
+
   return { success: true, count: items.length };
+}
+
+export async function importBUJKMasterDetailBatch(
+  masterRecords: BUJKInsert[],
+  sbuRecords: Omit<BUJKSbuInsert, "bujk_id">[]
+): Promise<BUJKMasterDetailImportResult> {
+  // Deduplikasi sbuRecords berdasarkan 5 kolom unik sebelum dikirim ke database/store
+  const dedupMap = new Map<string, Omit<BUJKSbuInsert, "bujk_id">>();
+  let inBatchSkipped = 0;
+
+  for (const sbu of sbuRecords) {
+    const cleanRow: Omit<BUJKSbuInsert, "bujk_id"> = {
+      ...sbu,
+      nib: String(sbu.nib ?? "").trim(),
+      nomor_registrasi: String(sbu.nomor_registrasi ?? "").trim(),
+      kbli: String(sbu.kbli ?? "").trim(),
+      judul_kbli: String(sbu.judul_kbli ?? "").trim(),
+      kode_subklasifikasi: String(sbu.kode_subklasifikasi ?? "").trim(),
+      subklasifikasi: String(sbu.subklasifikasi ?? "").trim()
+    };
+    const key = buildSbuDedupKey(cleanRow);
+    if (!dedupMap.has(key)) {
+      dedupMap.set(key, cleanRow);
+    } else {
+      inBatchSkipped++;
+    }
+  }
+  const uniqueSbu = Array.from(dedupMap.values());
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        // 1. Ambil record eksisting agar id, npwp, kecamatan, kontak lama tidak tertimpa
+        const existingRes = await fetchAllPaginated<BUJKItem>((from, to) =>
+          client.from("bujk").select("*").range(from, to)
+        );
+        const existingByNib = new Map<string, BUJKItem>();
+        (existingRes.data || []).forEach((row) => {
+          if (row.nib) existingByNib.set(row.nib.trim(), row);
+        });
+
+        const nowIso = new Date().toISOString();
+        const mergedMasters: BUJKInsert[] = masterRecords.map((m) => {
+          const cleanNib = m.nib.trim();
+          const prev = existingByNib.get(cleanNib);
+          return {
+            id: prev?.id || m.id || `BUJK-${cleanNib}`,
+            nama_badan_usaha: m.nama_badan_usaha,
+            bentuk_usaha: m.bentuk_usaha ?? prev?.bentuk_usaha ?? null,
+            nib: cleanNib,
+            npwp: m.npwp ?? prev?.npwp ?? null,
+            penanggung_jawab: m.penanggung_jawab ?? m.nama_pjbu ?? prev?.penanggung_jawab ?? null,
+            nama_pjbu: m.nama_pjbu ?? m.penanggung_jawab ?? prev?.nama_pjbu ?? null,
+            nama_pjtbu: m.nama_pjtbu ?? prev?.nama_pjtbu ?? null,
+            asosiasi: m.asosiasi ?? prev?.asosiasi ?? null,
+            kualifikasi: m.kualifikasi,
+            kecamatan: m.kecamatan ?? prev?.kecamatan ?? null,
+            kode_kecamatan: m.kode_kecamatan ?? prev?.kode_kecamatan ?? null,
+            alamat: m.alamat ?? prev?.alamat ?? null,
+            telepon: m.telepon ?? prev?.telepon ?? null,
+            email: m.email ?? prev?.email ?? null,
+            jumlah_sbu: m.jumlah_sbu ?? prev?.jumlah_sbu ?? 0,
+            tanggal_kedaluwarsa_sbu: m.tanggal_kedaluwarsa_sbu ?? prev?.tanggal_kedaluwarsa_sbu ?? null,
+            status_verifikasi: m.status_verifikasi ?? prev?.status_verifikasi ?? "Aktif",
+            proyek_aktif_count: m.proyek_aktif_count ?? prev?.proyek_aktif_count ?? 0,
+            dokumen_legalitas_url: prev?.dokumen_legalitas_url ?? null,
+            updated_at: nowIso
+          };
+        });
+
+        // 2. Chunked upsert master perusahaan berdasarkan nib
+        const nibToId = new Map<string, string>();
+        existingByNib.forEach((v, k) => nibToId.set(k, v.id));
+
+        const masterChunkSize = 300;
+        for (let i = 0; i < mergedMasters.length; i += masterChunkSize) {
+          const chunk = mergedMasters.slice(i, i + masterChunkSize);
+          let { data, error } = await (client.from("bujk") as any)
+            .upsert(chunk, { onConflict: "nib" })
+            .select("id, nib");
+
+          if (error && isSchemaMissingError(error) && uniqueSbu.length === 0) {
+            const legacyChunk = chunk.map(stripExtendedBujkColumns);
+            const retry = await (client.from("bujk") as any)
+              .upsert(legacyChunk, { onConflict: "nib" })
+              .select("id, nib");
+            data = retry.data;
+            error = retry.error;
+          }
+
+          if (error) throw error;
+          (data || []).forEach((row: { id: string; nib: string }) => {
+            nibToId.set(row.nib.trim(), row.id);
+          });
+        }
+
+        // 3. Chunked upsert detail KBLI & SBU dengan ignoreDuplicates: true
+        const sbuPayloads: BUJKSbuInsert[] = uniqueSbu
+          .map((s) => {
+            const bujkId = nibToId.get(s.nib.trim());
+            if (!bujkId) return null;
+            return {
+              ...s,
+              bujk_id: bujkId,
+              updated_at: nowIso
+            };
+          })
+          .filter(Boolean) as BUJKSbuInsert[];
+
+        let insertedCount = 0;
+        const sbuChunkSize = 500;
+        for (let i = 0; i < sbuPayloads.length; i += sbuChunkSize) {
+          const chunk = sbuPayloads.slice(i, i + sbuChunkSize);
+          const { data, error } = await (client.from("bujk_sbu") as any)
+            .upsert(chunk, {
+              onConflict: "nib,nomor_registrasi,kbli,judul_kbli,kode_subklasifikasi",
+              ignoreDuplicates: true
+            })
+            .select("id");
+          if (error) {
+            if (isSchemaMissingError(error)) {
+              throw new Error("Tabel public.bujk_sbu belum ditemukan. Jalankan migrasi SQL 029_bujk_master_sbu_detail_schema.sql pada Supabase terlebih dahulu.");
+            }
+            throw error;
+          }
+          insertedCount += data?.length || 0;
+        }
+
+        return {
+          success: true,
+          companyCount: mergedMasters.length,
+          sbuInsertedCount: insertedCount,
+          sbuSkippedDuplicateCount: inBatchSkipped + Math.max(0, sbuPayloads.length - insertedCount)
+        };
+      }
+    } catch (err: any) {
+      console.error("Import Master-Detail BUJK error on Supabase:", err);
+      return {
+        success: false,
+        companyCount: 0,
+        sbuInsertedCount: 0,
+        sbuSkippedDuplicateCount: 0,
+        error: err.message || "Gagal mengimpor data BUJK & SBU ke PostgreSQL"
+      };
+    }
+  }
+
+  // Fallback offline store (menggunakan NIB sebagai kunci unik perusahaan + 5-kolom untuk SBU)
+  const nowIso = new Date().toISOString();
+  const masterMap = new Map<string, BUJKItem>();
+  readOfflineBujkMaster().forEach((m) => masterMap.set(m.nib.trim(), m));
+
+  const sbuMap = new Map<string, BUJKSbuItem>();
+  readOfflineBujkSbu().forEach((s) => sbuMap.set(buildSbuDedupKey(s), s));
+
+  const nibToId = new Map<string, string>();
+  masterMap.forEach((v, k) => nibToId.set(k, v.id));
+
+  for (const m of masterRecords) {
+    const cleanNib = m.nib.trim();
+    const prev = masterMap.get(cleanNib);
+    const id = prev?.id || m.id || `BUJK-${cleanNib}`;
+    nibToId.set(cleanNib, id);
+
+    masterMap.set(cleanNib, {
+      id,
+      nama_badan_usaha: m.nama_badan_usaha,
+      bentuk_usaha: m.bentuk_usaha ?? prev?.bentuk_usaha ?? null,
+      nib: cleanNib,
+      npwp: m.npwp ?? prev?.npwp ?? null,
+      penanggung_jawab: m.penanggung_jawab ?? m.nama_pjbu ?? prev?.penanggung_jawab ?? null,
+      nama_pjbu: m.nama_pjbu ?? m.penanggung_jawab ?? prev?.nama_pjbu ?? null,
+      nama_pjtbu: m.nama_pjtbu ?? prev?.nama_pjtbu ?? null,
+      asosiasi: m.asosiasi ?? prev?.asosiasi ?? null,
+      kualifikasi: m.kualifikasi,
+      kecamatan: m.kecamatan ?? prev?.kecamatan ?? null,
+      kode_kecamatan: m.kode_kecamatan ?? prev?.kode_kecamatan ?? null,
+      alamat: m.alamat ?? prev?.alamat ?? null,
+      telepon: m.telepon ?? prev?.telepon ?? null,
+      email: m.email ?? prev?.email ?? null,
+      jumlah_sbu: m.jumlah_sbu ?? prev?.jumlah_sbu ?? 0,
+      tanggal_kedaluwarsa_sbu: m.tanggal_kedaluwarsa_sbu ?? prev?.tanggal_kedaluwarsa_sbu ?? null,
+      status_verifikasi: m.status_verifikasi ?? prev?.status_verifikasi ?? "Aktif",
+      proyek_aktif_count: m.proyek_aktif_count ?? prev?.proyek_aktif_count ?? 0,
+      dokumen_legalitas_url: prev?.dokumen_legalitas_url ?? null,
+      created_at: prev?.created_at || nowIso,
+      updated_at: nowIso
+    });
+  }
+
+  let newSbuInserted = 0;
+  let existingSkipped = 0;
+  uniqueSbu.forEach((s, idx) => {
+    const cleanNib = s.nib.trim();
+    const key = buildSbuDedupKey(s);
+    if (sbuMap.has(key)) {
+      existingSkipped++;
+      return;
+    }
+    const bujkId = nibToId.get(cleanNib);
+    if (!bujkId) return;
+    newSbuInserted++;
+    sbuMap.set(key, {
+      id: `local-sbu-${cleanNib}-${sbuMap.size + idx + 1}`,
+      bujk_id: bujkId,
+      nib: cleanNib,
+      kbli: s.kbli ?? "",
+      judul_kbli: s.judul_kbli ?? "",
+      nomor_registrasi: s.nomor_registrasi ?? "",
+      kode_subklasifikasi: s.kode_subklasifikasi ?? "",
+      subklasifikasi: s.subklasifikasi ?? "",
+      kualifikasi: s.kualifikasi ?? "K",
+      sifat: s.sifat ?? "Umum",
+      asosiasi: s.asosiasi ?? null,
+      nama_pjtbu: s.nama_pjtbu ?? null,
+      nama_pjskbu: s.nama_pjskbu ?? null,
+      nama_pjskbu_2: s.nama_pjskbu_2 ?? null,
+      tanggal_ditetapkan: s.tanggal_ditetapkan ?? null,
+      tanggal_masa_berlaku: s.tanggal_masa_berlaku ?? null,
+      created_at: nowIso,
+      updated_at: nowIso
+    });
+  });
+
+  const allSbu = Array.from(sbuMap.values());
+  const today = getTodayISODate();
+  const activeCountByBujk = new Map<string, number>();
+  for (const s of allSbu) {
+    if (isSbuActive(s.tanggal_masa_berlaku, today)) {
+      activeCountByBujk.set(s.bujk_id, (activeCountByBujk.get(s.bujk_id) || 0) + 1);
+    }
+  }
+  masterMap.forEach((m, nibKey) => {
+    if (activeCountByBujk.has(m.id) || allSbu.some((s) => s.bujk_id === m.id)) {
+      masterMap.set(nibKey, {
+        ...m,
+        jumlah_sbu: activeCountByBujk.get(m.id) || 0
+      });
+    }
+  });
+
+  writeOfflineBujkMaster(Array.from(masterMap.values()));
+  writeOfflineBujkSbu(allSbu);
+
+  return {
+    success: true,
+    companyCount: masterRecords.length,
+    sbuInsertedCount: newSbuInserted,
+    sbuSkippedDuplicateCount: inBatchSkipped + existingSkipped
+  };
 }
 
 // =============================================================================
@@ -503,6 +1140,31 @@ export async function deletePaket(id: string): Promise<{ success: boolean; error
   }
 
   return { success: true };
+}
+
+export async function bulkDeletePaket(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client.from("paket_pekerjaan") as any)
+          .delete()
+          .in("id", ids);
+
+        if (error) throw error;
+        return { success: true, count: ids.length };
+      }
+    } catch (err: any) {
+      console.error("Error bulk deleting Paket on Supabase:", err);
+      return { success: false, count: 0, error: err.message || "Gagal menghapus paket pekerjaan terpilih" };
+    }
+  }
+
+  return { success: true, count: ids.length };
 }
 
 export async function batchInsertPaket(items: PaketInsert[]): Promise<{ success: boolean; count: number; error?: string }> {

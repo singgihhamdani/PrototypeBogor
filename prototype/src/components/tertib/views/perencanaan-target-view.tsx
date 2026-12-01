@@ -1,18 +1,21 @@
 "use client";
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import PerencanaanSubtabNav from "@/components/tertib/perencanaan-subtab-nav";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
 import { mockTargetRecords, TargetRecord } from "@/data/tertib-mock-data";
 import { 
   DataTableView, 
-  ModalForm, ColumnDef 
+  ModalForm, ColumnDef,
+  BulkDeleteDialog
 } from "@/components/common";
 import { 
   Target, Plus, Download, Layers, Calendar, 
   Briefcase, Eye, Edit, Trash2, ArrowUpDown, 
   Search, RotateCcw, AlertTriangle
 } from "lucide-react";
+import { logDataActivity } from "@/lib/audit-log";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface PerencanaanTargetViewProps {
   tertibType: TertibType;
@@ -21,6 +24,8 @@ interface PerencanaanTargetViewProps {
 type SortOption = "terkini" | "target-desc" | "target-asc" | "nama";
 
 export default function PerencanaanTargetView({ tertibType }: PerencanaanTargetViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const [data, setData] = useState<TargetRecord[]>(
     mockTargetRecords.filter((r) => r.tertibType === tertibType)
@@ -40,6 +45,8 @@ export default function PerencanaanTargetView({ tertibType }: PerencanaanTargetV
   const [detailTarget, setDetailTarget] = useState<TargetRecord | null>(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<TargetRecord[]>([]);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Form State Tambah
   const [formIndikator, setFormIndikator] = useState("");
@@ -177,8 +184,36 @@ export default function PerencanaanTargetView({ tertibType }: PerencanaanTargetV
   const handleConfirmDelete = () => {
     if (!deletingTarget) return;
     setData((prev) => prev.filter((item) => item.id !== deletingTarget.id));
+    logDataActivity({
+      action: "delete",
+      module: `Perencanaan Target (${config.shortTitle})`,
+      format: "db",
+      recordCount: 1,
+      user: user?.name || "Admin Perencanaan Jakon",
+      status: "success",
+      details: `Menghapus target sasaran "${deletingTarget.indikator}" (ID: ${deletingTarget.id})`
+    });
     setShowDeleteDialog(false);
     setDeletingTarget(null);
+  };
+
+  // Handler Hapus Massal Target
+  const handleConfirmBulkDelete = () => {
+    if (bulkDeleteRows.length === 0) return;
+    const ids = bulkDeleteRows.map((r) => r.id);
+    const idSet = new Set(ids);
+    setData((prev) => prev.filter((item) => !idSet.has(item.id)));
+    logDataActivity({
+      action: "delete",
+      module: `Perencanaan Target (${config.shortTitle})`,
+      format: "db",
+      recordCount: ids.length,
+      user: user?.name || "Admin Perencanaan Jakon",
+      status: "success",
+      details: `Hapus massal ${ids.length} target sasaran pengawasan`
+    });
+    clearBulkSelectionRef.current?.();
+    setBulkDeleteRows([]);
   };
 
   // Handler Tambah Target Baru (Murni Perencanaan tanpa input realisasi)
@@ -695,6 +730,12 @@ export default function PerencanaanTargetView({ tertibType }: PerencanaanTargetV
         columns={columns}
         defaultPageSize={10}
         exportFileName={`Target_Pengawasan_${tertibType}`}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="target sasaran"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="EDIT"
         actionsRender={(row) => (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
@@ -1475,6 +1516,17 @@ export default function PerencanaanTargetView({ tertibType }: PerencanaanTargetV
           </div>
         </div>
       )}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        entityLabel="target sasaran"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.indikator,
+          subLabel: `${r.targetKuantitatif} ${r.satuan} • TA ${r.tahun} • ${r.kategori}`
+        }))}
+      />
     </div>
   );
 }

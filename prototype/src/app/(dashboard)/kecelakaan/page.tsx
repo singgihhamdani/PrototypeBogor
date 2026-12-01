@@ -10,16 +10,19 @@ import {
 } from "lucide-react";
 import projectsData from "@/data/projects.json";
 import { 
-  StatusBadge, ModalForm 
+  StatusBadge, ModalForm, BulkActionBar, BulkDeleteDialog 
 } from "@/components/common";
 import BatchImportModal from "@/components/common/batch-import-modal";
 import { exportToSpreadsheet } from "@/lib/export-utils";
 import { TEMPLATE_KECELAKAAN } from "@/lib/sipjaki-templates";
 import { 
-  fetchKecelakaanList, createKecelakaan, updateKecelakaan, deleteKecelakaan,
+  fetchKecelakaanList, createKecelakaan, updateKecelakaan, deleteKecelakaan, bulkDeleteKecelakaan,
   batchInsertKecelakaan, DataSourceStatus, KecelakaanItem, KecelakaanInsert 
 } from "@/lib/services/kecelakaan-service";
 import { createClient } from "@/lib/supabase/client";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 
 // Format Rupiah Akuntansi
 function formatRupiahFull(value: number): string {
@@ -32,6 +35,8 @@ function formatRupiahFull(value: number): string {
 }
 
 export default function KecelakaanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "k3");
   const [incidents, setIncidents] = useState<KecelakaanItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [dataStatus, setDataStatus] = useState<DataSourceStatus>({ 
@@ -51,6 +56,7 @@ export default function KecelakaanPage() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [selectedIncident, setSelectedIncident] = useState<KecelakaanItem | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -135,10 +141,19 @@ export default function KecelakaanPage() {
 
   // Pagination Logic
   const totalPages = Math.ceil(filteredIncidents.length / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedIncidents = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return filteredIncidents.slice(start, start + pageSize);
-  }, [filteredIncidents, currentPage, pageSize]);
+  }, [filteredIncidents, safePage, pageSize]);
+
+  const filteredIds = useMemo(() => filteredIncidents.map((i) => i.id), [filteredIncidents]);
+  const selection = useTableSelection(filteredIds);
+  const pageIds = useMemo(() => paginatedIncidents.map((i) => i.id), [paginatedIncidents]);
+  const selectedIncidentsList = useMemo(
+    () => filteredIncidents.filter((i) => selection.isSelected(i.id)),
+    [filteredIncidents, selection]
+  );
 
   // Statistik Eksekutif (2 Kartu Informasi)
   const totalKejadian = incidents.length;
@@ -346,11 +361,52 @@ export default function KecelakaanPage() {
       const res = await deleteKecelakaan(selectedIncident.id);
       if (res.success) {
         setIncidents(prev => prev.filter(i => i.id !== selectedIncident.id));
+        logDataActivity({
+          action: "delete",
+          module: "Pelaporan Kecelakaan K3",
+          format: "db",
+          recordCount: 1,
+          user: user?.name || "Pengawas SMKK",
+          status: "success",
+          details: `Menghapus laporan K3 [${selectedIncident.id}] ${selectedIncident.nama_pekerjaan}`
+        });
         setShowDeleteDialog(false);
         setSelectedIncident(null);
         alert(`Laporan kecelakaan "${selectedIncident.id}" berhasil dihapus.`);
       } else {
         alert(res.error || "Gagal menghapus laporan kecelakaan");
+      }
+    } catch (err: any) {
+      alert("Terjadi kesalahan: " + err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Confirm Hapus Massal Kecelakaan
+  const handleBulkDeleteConfirm = async () => {
+    if (selectedIncidentsList.length === 0) return;
+    setIsSubmitting(true);
+    try {
+      const ids = selectedIncidentsList.map((i) => i.id);
+      const res = await bulkDeleteKecelakaan(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setIncidents((prev) => prev.filter((i) => !idSet.has(i.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Pelaporan Kecelakaan K3",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Pengawas SMKK",
+          status: "success",
+          details: `Hapus massal ${ids.length} laporan kecelakaan K3 (${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", ..." : ""})`
+        });
+        selection.clearSelection();
+        setShowBulkDeleteDialog(false);
+        alert(`${ids.length} laporan kecelakaan terpilih berhasil dihapus.`);
+      } else {
+        alert(res.error || "Gagal menghapus laporan kecelakaan terpilih");
       }
     } catch (err: any) {
       alert("Terjadi kesalahan: " + err.message);
@@ -815,11 +871,38 @@ export default function KecelakaanPage() {
           </div>
         </div>
 
+        {allowBulkDelete && selection.selectedCount > 0 && (
+          <div style={{ padding: "12px 20px", borderBottom: "1px solid #E2E8F0", backgroundColor: "#F8FAFC" }}>
+            <BulkActionBar
+              selectedCount={selection.selectedCount}
+              onClearSelection={selection.clearSelection}
+              entityLabel="catatan K3"
+              disabled={isSubmitting}
+              onDeleteClick={() => setShowBulkDeleteDialog(true)}
+            />
+          </div>
+        )}
+
         {/* Responsive Horizontal Scroll Container */}
         <div style={{ overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px", minWidth: "1600px" }}>
             <thead>
               <tr style={{ backgroundColor: "#0F2E5C", color: "#FFFFFF" }}>
+                {allowBulkDelete && (
+                  <th style={{ padding: "12px 10px", textAlign: "center", width: "44px", borderRight: "1px solid rgba(255,255,255,0.1)" }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua catatan K3 di halaman ini"
+                      title="Pilih Semua di Halaman Ini"
+                      checked={selection.isAllPageSelected(pageIds)}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selection.isSomePageSelected(pageIds);
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#FFC000" }}
+                    />
+                  </th>
+                )}
                 <th style={{ padding: "12px 14px", textAlign: "left", fontSize: "11px", fontWeight: 800, minWidth: "220px", borderRight: "1px solid rgba(255,255,255,0.1)" }}>
                   PEKERJAAN
                 </th>
@@ -859,7 +942,7 @@ export default function KecelakaanPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={11} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 12 : 11} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
                       <Loader2 style={{ width: "20px", height: "20px", animation: "spin 1s linear infinite", color: "#0F2E5C" }} />
                       <span>Memuat data kecelakaan kerja...</span>
@@ -868,7 +951,7 @@ export default function KecelakaanPage() {
                 </tr>
               ) : paginatedIncidents.length === 0 ? (
                 <tr>
-                  <td colSpan={11} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
+                  <td colSpan={allowBulkDelete ? 12 : 11} style={{ padding: "40px 20px", textAlign: "center", color: "#64748B" }}>
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "8px" }}>
                       <ShieldAlert style={{ width: "32px", height: "32px", color: "#CBD5E1" }} />
                       <span style={{ fontWeight: 700 }}>Tidak ada catatan kecelakaan kerja yang memenuhi kriteria</span>
@@ -885,17 +968,30 @@ export default function KecelakaanPage() {
               ) : (
                 paginatedIncidents.map((row, idx) => {
                   const isEven = idx % 2 === 0;
+                  const isRowSelected = allowBulkDelete && selection.isSelected(row.id);
+                  const rowBg = isRowSelected ? "#EFF6FF" : isEven ? "#FFFFFF" : "#F8FAFC";
                   return (
                     <tr 
                       key={row.id}
                       style={{ 
-                        backgroundColor: isEven ? "#FFFFFF" : "#F8FAFC",
+                        backgroundColor: rowBg,
                         borderBottom: "1px solid #E2E8F0",
                         transition: "background-color 0.15s ease"
                       }}
-                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "#F1F5F9"}
-                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = isEven ? "#FFFFFF" : "#F8FAFC"}
+                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = isRowSelected ? "#DBEAFE" : "#F1F5F9"}
+                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = rowBg}
                     >
+                      {allowBulkDelete && (
+                        <td style={{ padding: "10px", textAlign: "center", borderRight: "1px solid #E2E8F0" }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih catatan ${row.id}`}
+                            checked={isRowSelected}
+                            onChange={(e) => selection.toggleRow(row.id, e.target.checked)}
+                            style={{ width: "15px", height: "15px", cursor: "pointer", accentColor: "#0F2E5C" }}
+                          />
+                        </td>
+                      )}
                       {/* 1. PEKERJAAN */}
                       <td style={{ padding: "10px 14px", borderRight: "1px solid #E2E8F0" }}>
                         <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
@@ -1913,6 +2009,20 @@ export default function KecelakaanPage() {
           </div>
         </div>
       )}
+
+      {/* 9B. Dialog Konfirmasi Hapus Massal K3 */}
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteDialog}
+        onClose={() => setShowBulkDeleteDialog(false)}
+        onConfirm={handleBulkDeleteConfirm}
+        isLoading={isSubmitting}
+        entityLabel="catatan kecelakaan K3"
+        items={selectedIncidentsList.map((inc) => ({
+          id: inc.id,
+          label: `[${inc.id}] ${inc.nama_pekerjaan}`,
+          subLabel: `${inc.nama_perusahaan} • ${inc.tanggal} • ${inc.kategori_kerugian}`
+        }))}
+      />
 
       {/* 10. Batch Import Modal (Validator Format SIPJAKI) */}
       <BatchImportModal

@@ -29,6 +29,12 @@ export type { DocumentUploadMiniModalProps } from "./document-upload-mini-modal"
 export { default as DocCompletionBar } from "./doc-completion-bar";
 export type { DocCompletionBarProps } from "./doc-completion-bar";
 
+export { default as BulkActionBar } from "./bulk-action-bar";
+export type { BulkActionBarProps } from "./bulk-action-bar";
+
+export { default as BulkDeleteDialog } from "./bulk-delete-dialog";
+export type { BulkDeleteDialogProps, BulkDeletePreviewItem } from "./bulk-delete-dialog";
+
 export { default as AiCopilotDrawer } from "./ai-copilot-drawer";
 export { default as AiActionCard } from "./ai-action-card";
 

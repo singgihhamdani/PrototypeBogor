@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import PerencanaanSubtabNav from "@/components/tertib/perencanaan-subtab-nav";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
@@ -7,7 +7,8 @@ import { mockAnggaranRecords, AnggaranRecord } from "@/data/tertib-mock-data";
 import {
   StatusBadge, FileUploader, DataTableView,
   ModalForm, ColumnDef, BatchImportModal,
-  DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar
+  DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar,
+  BulkDeleteDialog
 } from "@/components/common";
 import { 
   Wallet, Plus, Download, FileText, CheckCircle2, 
@@ -18,6 +19,7 @@ import {
 import { TEMPLATE_PERENCANAAN_ANGGARAN } from "@/lib/sipjaki-templates";
 import { logDataActivity } from "@/lib/audit-log";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface PerencanaanAnggaranViewProps {
   tertibType: TertibType;
@@ -26,6 +28,8 @@ interface PerencanaanAnggaranViewProps {
 type SortOption = "terkini" | "pagu-desc" | "pagu-asc" | "nama";
 
 export default function PerencanaanAnggaranView({ tertibType }: PerencanaanAnggaranViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const [data, setData] = useState<AnggaranRecord[]>(() =>
     mockAnggaranRecords.filter((r) => r.tertibType === tertibType).map((r) => ({
@@ -65,6 +69,9 @@ export default function PerencanaanAnggaranView({ tertibType }: PerencanaanAngga
   // Delete Confirmation State (Standar SIPJAKI: Fitur Hapus)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<AnggaranRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<AnggaranRecord[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Form State Tambah
   const [formProgram, setFormProgram] = useState("");
@@ -300,8 +307,54 @@ export default function PerencanaanAnggaranView({ tertibType }: PerencanaanAngga
   const handleConfirmDelete = () => {
     if (!deletingRecord) return;
     setData((prev) => prev.filter((item) => item.id !== deletingRecord.id));
+    logDataActivity({
+      action: "delete",
+      module: `Perencanaan Anggaran (${config.shortTitle})`,
+      format: "db",
+      recordCount: 1,
+      user: user?.name || "Admin Perencanaan Jakon",
+      status: "success",
+      details: `Menghapus pos anggaran "${deletingRecord.program}" (ID: ${deletingRecord.id})`
+    });
     setShowDeleteConfirm(false);
     setDeletingRecord(null);
+  };
+
+  // Handler Eksekusi Hapus Massal Anggaran
+  const handleConfirmBulkDelete = async () => {
+    if (bulkDeleteRows.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = bulkDeleteRows.map((r) => r.id);
+      if (isSupabaseConfigured()) {
+        try {
+          const supabase = createClient();
+          if (supabase) {
+            await (supabase as any)
+              .from("pengawasan_anggaran_perencanaan")
+              .delete()
+              .in("id", ids);
+          }
+        } catch (err) {
+          console.warn("Supabase bulk delete anggaran error:", err);
+        }
+      }
+      const idSet = new Set(ids);
+      setData((prev) => prev.filter((item) => !idSet.has(item.id)));
+      logDataActivity({
+        action: "delete",
+        module: `Perencanaan Anggaran (${config.shortTitle})`,
+        format: "db",
+        recordCount: ids.length,
+        user: user?.name || "Admin Perencanaan Jakon",
+        status: "success",
+        details: `Hapus massal ${ids.length} pos anggaran pengawasan`
+      });
+      clearBulkSelectionRef.current?.();
+      setBulkDeleteRows([]);
+    } finally {
+      setIsBulkDeleting(false);
+    }
   };
 
   // Kolom Tabel Standar SIPJAKI (Tanpa kolom Realisasi dan % Serapan)
@@ -805,6 +858,12 @@ export default function PerencanaanAnggaranView({ tertibType }: PerencanaanAngga
           { key: "dokumenRka", label: "Dokumen" },
           { key: "status", label: "Status Usulan" }
         ]}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="pos anggaran"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="EDIT"
         actionsRender={(row) => (
           <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
@@ -1531,6 +1590,20 @@ export default function PerencanaanAnggaranView({ tertibType }: PerencanaanAngga
           onSave={handleSaveUploadedDoc}
         />
       )}
+
+      {/* Dialog Konfirmasi Hapus Massal Anggaran */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="pos anggaran"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.program,
+          subLabel: `TA ${r.tahun} • ${r.sumberDana} • Rp ${r.paguAnggaran.toLocaleString("id-ID")}`
+        }))}
+      />
 
       {/* Batch Import Modal */}
       <BatchImportModal<AnggaranRecord>

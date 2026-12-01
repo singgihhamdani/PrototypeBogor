@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
 import { mockPelaporanRecords, PelaporanRecord } from "@/data/tertib-mock-data";
@@ -12,14 +12,17 @@ import {
 import DataTableView, { ColumnDef } from "@/components/common/data-table-view";
 import ModalForm from "@/components/common/modal-form";
 import FileUploader from "@/components/common/file-uploader";
+import BulkDeleteDialog from "@/components/common/bulk-delete-dialog";
 import { exportToSpreadsheet, ExportColumn } from "@/lib/export-utils";
 import { logDataActivity } from "@/lib/audit-log";
 import { 
   fetchPelaporanList, 
   createPelaporanRecord, 
   updatePelaporanRecord, 
-  deletePelaporanRecord 
+  deletePelaporanRecord,
+  bulkDeletePelaporanRecords
 } from "@/lib/services/pelaporan-service";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 const pelaporanExportColumns: ExportColumn[] = [
   { key: "jenisLaporan", label: "Jenis Laporan", sipjakiLabel: "jenis_laporan" },
@@ -38,6 +41,8 @@ interface PelaporanViewProps {
 }
 
 export default function PelaporanView({ tertibType }: PelaporanViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const [data, setData] = useState<PelaporanRecord[]>(() =>
     mockPelaporanRecords.filter((r) => r.tertibType === tertibType)
@@ -54,6 +59,9 @@ export default function PelaporanView({ tertibType }: PelaporanViewProps) {
   const [selectedReportDetail, setSelectedReportDetail] = useState<PelaporanRecord | null>(null);
   const [reportToEdit, setReportToEdit] = useState<PelaporanRecord | null>(null);
   const [reportToDelete, setReportToDelete] = useState<PelaporanRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<PelaporanRecord[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Form State untuk Buat Laporan Baru
   const [formData, setFormData] = useState({
@@ -296,6 +304,35 @@ export default function PelaporanView({ tertibType }: PelaporanViewProps) {
       setReportToDelete(null);
     } else {
       alert(`Gagal menghapus data: ${res.error}`);
+    }
+  };
+
+  // Konfirmasi Hapus Massal Pelaporan
+  const handleConfirmBulkDelete = async () => {
+    if (bulkDeleteRows.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = bulkDeleteRows.map((r) => r.id);
+      const res = await bulkDeletePelaporanRecords(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setData((prev) => prev.filter((r) => !idSet.has(r.id)));
+        logDataActivity({
+          action: "delete",
+          module: `Pelaporan SIPJAKI (${config.shortTitle})`,
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Petugas Pembina Jakon",
+          status: "success",
+          details: `Hapus massal ${ids.length} berkas pelaporan pengawasan`
+        });
+        clearBulkSelectionRef.current?.();
+        setBulkDeleteRows([]);
+      } else {
+        alert(`Gagal menghapus berkas terpilih: ${res.error}`);
+      }
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -809,6 +846,12 @@ export default function PelaporanView({ tertibType }: PelaporanViewProps) {
         columns={tableColumns}
         exportFileName={`Laporan_${tertibType}_SIPJAKI`}
         exportColumns={pelaporanExportColumns}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="berkas laporan"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="AKSI"
         actionsRender={(row) => (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
@@ -1548,6 +1591,18 @@ export default function PelaporanView({ tertibType }: PelaporanViewProps) {
           </div>
         </ModalForm>
       )}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="berkas pelaporan"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.namaLaporan || r.judulLaporan || r.id,
+          subLabel: `${r.jenisLaporan} • TA ${r.tahun} • ${r.status}`
+        }))}
+      />
     </div>
   );
 }

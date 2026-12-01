@@ -209,3 +209,37 @@ export function hasRole(user: User | null, allowedRoles: RoleCode[]): boolean {
   if (!user) return false;
   return allowedRoles.includes(user.role);
 }
+
+/**
+ * Menentukan apakah pengguna berwenang melakukan aksi hapus massal (bulk delete) pada modul tertentu.
+ * Peran read-only (EKSEKUTIF) dan portal eksternal (OPERATOR_BUJK, PESERTA_TKK) selalu diblokir.
+ */
+export function canBulkDelete(user: User | null, resource?: string): boolean {
+  if (!user) return false;
+  if (user.role === 'SUPER_ADMIN') return true;
+  if (
+    user.role === 'EKSEKUTIF' ||
+    user.role === 'OPERATOR_BUJK' ||
+    user.role === 'PESERTA_TKK'
+  ) {
+    return false;
+  }
+  if (user.role === 'ADMIN_BIDANG') {
+    if (user.permissions.includes('*:*')) return true;
+    if (resource && user.permissions.length > 1) {
+      if (
+        hasPermission(user, resource, 'delete') ||
+        hasPermission(user, resource, 'update') ||
+        hasPermission(user, resource, 'create')
+      ) {
+        return true;
+      }
+      if (resource === 'training' && user.variant === 'PELATIHAN') {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}

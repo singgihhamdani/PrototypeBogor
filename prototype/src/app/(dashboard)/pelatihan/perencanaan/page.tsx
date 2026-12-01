@@ -2,27 +2,34 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
-import { 
-  Award, Plus, FileText, CheckCircle2, 
-  Calendar, Search, Users, ShieldCheck, Trash2, Eye, 
+import {
+  Award, Plus, FileText, CheckCircle2,
+  Calendar, Search, Users, ShieldCheck, Trash2, Eye,
   RotateCcw, Filter, ChevronLeft, ChevronRight, ExternalLink,
   Edit3, Clock, Database as DbIcon, Loader2, X,
   ArrowUpDown, ArrowUp, ArrowDown, FileSpreadsheet, MapPin, Building2,
   Sparkles, Check, AlertTriangle, Layers, Download, Upload, Copy, Share2,
   Send, UserCheck, UserX, AlertCircle, FileCheck
 } from "lucide-react";
-import { 
-  fetchPerencanaanPelatihanSipjakiList, createPerencanaanPelatihanSipjaki, 
+import {
+  fetchPerencanaanPelatihanSipjakiList, createPerencanaanPelatihanSipjaki,
   updatePerencanaanPelatihanSipjaki, deletePerencanaanPelatihanSipjaki,
+  bulkDeletePerencanaanPelatihanSipjaki,
   PerencanaanPelatihanSipjakiItem, PerencanaanPelatihanSipjakiInsert,
   DataSourceStatus
 } from "@/lib/services/pelatihan-service";
+import { BulkActionBar, BulkDeleteDialog } from "@/components/common";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
+import { useTableSelection } from "@/lib/use-table-selection";
+import { logDataActivity } from "@/lib/audit-log";
 import {
   fetchPesertaList, createPeserta, updatePesertaDokumen,
   PesertaItem, evaluateSyaratKelengkapan, generateIdTkk
 } from "@/lib/services/peserta-service";
 
 export default function PerencanaanPelatihanPage() {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "training");
   const currentYearStr = "2026";
 
   // Data Perencanaan state
@@ -51,6 +58,7 @@ export default function PerencanaanPelatihanPage() {
   const [showDocModal, setShowDocModal] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
   const [showPesertaModal, setShowPesertaModal] = useState(false);
   const [showUploadSyaratModal, setShowUploadSyaratModal] = useState(false);
   const [showShareFormModal, setShowShareFormModal] = useState(false);
@@ -179,10 +187,19 @@ export default function PerencanaanPelatihanPage() {
   // Paginated Data
   const totalEntries = sortedData.length;
   const totalPages = Math.ceil(totalEntries / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedData = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return sortedData.slice(start, start + pageSize);
-  }, [sortedData, currentPage, pageSize]);
+  }, [sortedData, safePage, pageSize]);
+
+  const sortedIds = useMemo(() => sortedData.map((item) => item.id), [sortedData]);
+  const selection = useTableSelection(sortedIds);
+  const pageIds = useMemo(() => paginatedData.map((item) => item.id), [paginatedData]);
+  const selectedItemsList = useMemo(
+    () => sortedData.filter((item) => selection.isSelected(item.id)),
+    [sortedData, selection]
+  );
 
   // Ringkasan Statistik
   const stats = useMemo(() => {
@@ -348,10 +365,51 @@ export default function PerencanaanPelatihanPage() {
       const res = await deletePerencanaanPelatihanSipjaki(selectedItem.id);
       if (res.success) {
         setPerencanaanList(prev => prev.filter(item => item.id !== selectedItem.id));
+        logDataActivity({
+          action: "delete",
+          module: "Perencanaan Pelatihan TKK",
+          format: "db",
+          recordCount: 1,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Menghapus usulan rencana [${selectedItem.id}] TA ${selectedItem.tahun}`
+        });
         setShowDeleteModal(false);
         triggerNotice(`Data usulan rencana berhasil dihapus.`);
       } else {
         alert("Gagal menghapus usulan: " + (res.error || "Terjadi kesalahan"));
+      }
+    } catch (err: any) {
+      alert("Kesalahan: " + err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Confirm Bulk Delete Perencanaan
+  const handleConfirmBulkDelete = async () => {
+    if (selectedItemsList.length === 0) return;
+    setIsSubmitting(true);
+    try {
+      const ids = selectedItemsList.map((item) => item.id);
+      const res = await bulkDeletePerencanaanPelatihanSipjaki(ids);
+      if (res.success) {
+        const idSet = new Set(ids);
+        setPerencanaanList(prev => prev.filter(item => !idSet.has(item.id)));
+        logDataActivity({
+          action: "delete",
+          module: "Perencanaan Pelatihan TKK",
+          format: "db",
+          recordCount: ids.length,
+          user: user?.name || "Admin Pelatihan",
+          status: "success",
+          details: `Hapus massal ${ids.length} usulan perencanaan pelatihan`
+        });
+        selection.clearSelection();
+        setShowBulkDeleteModal(false);
+        triggerNotice(`${ids.length} usulan perencanaan terpilih berhasil dihapus.`);
+      } else {
+        alert("Gagal menghapus usulan terpilih: " + (res.error || "Terjadi kesalahan"));
       }
     } catch (err: any) {
       alert("Kesalahan: " + err.message);
@@ -402,7 +460,7 @@ export default function PerencanaanPelatihanPage() {
         foto_url: inputFotoUrl || null,
         surat_tugas_url: inputSuratTugasUrl || null,
         status_kelengkapan: evalRes.status,
-        kelengkapan_rincian: evalRes.status === "Lengkap" 
+        kelengkapan_rincian: evalRes.status === "Lengkap"
           ? "Seluruh berkas persyaratan wajib (KTP, Ijazah, Foto) telah lengkap."
           : `Persyaratan belum lengkap (${evalRes.missingItems.join(", ")} belum ada).`,
         link_form_token: `token-form-${newIdTkk.toLowerCase()}`,
@@ -488,10 +546,10 @@ export default function PerencanaanPelatihanPage() {
 
   return (
     <div className="space-y-6">
-      
+
       {/* Toast Notification */}
       {actionNotice && (
-        <div 
+        <div
           style={{
             position: "fixed",
             top: "24px",
@@ -561,7 +619,7 @@ export default function PerencanaanPelatihanPage() {
 
       {/* 2. Tiga Kartu Ringkasan Informasi (Sesuai Desain Acuan Asli SIPJAKI PUPR - Bersih & Rapi) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
-        
+
         {/* KARTU 1: TOTAL USULAN RENCANA */}
         <div className="bg-white rounded-2xl border border-slate-200/90 p-5 shadow-xs flex items-center gap-4 hover:shadow-md transition-shadow">
           <div className="w-14 h-14 rounded-2xl bg-[#0F2E5C] text-[#FFC000] flex items-center justify-center shrink-0 shadow-xs">
@@ -677,7 +735,7 @@ export default function PerencanaanPelatihanPage() {
 
         {/* Right Side: Badge Default DESC & Search Box */}
         <div className="flex items-center gap-3">
-          <span 
+          <span
             className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200"
             title="Secara baku urutan data disusun kronologis terbalik (paling terbaru/update di atas)"
           >
@@ -703,16 +761,42 @@ export default function PerencanaanPelatihanPage() {
 
       {/* 4. Tabel Perencanaan Pelatihan (Light Surface Style Sesuai Acuan Baku SIPJAKI PUPR - 7 Kolom Baku) */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {allowBulkDelete && selection.selectedCount > 0 && (
+          <div className="p-3 px-4 border-b border-slate-200 bg-slate-50/70">
+            <BulkActionBar
+              selectedCount={selection.selectedCount}
+              onClearSelection={selection.clearSelection}
+              entityLabel="usulan perencanaan"
+              disabled={isSubmitting}
+              onDeleteClick={() => setShowBulkDeleteModal(true)}
+            />
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
               <tr className="bg-slate-50/90 border-b border-slate-200 text-slate-600 uppercase font-extrabold tracking-wider text-[11px]">
+                {allowBulkDelete && (
+                  <th className="py-3.5 px-3 text-center w-10 border-r border-slate-200/80">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua usulan perencanaan di halaman ini"
+                      title="Pilih Semua di Halaman Ini"
+                      checked={selection.isAllPageSelected(pageIds)}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selection.isSomePageSelected(pageIds);
+                      }}
+                      onChange={(e) => selection.togglePage(pageIds, e.target.checked)}
+                      className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                    />
+                  </th>
+                )}
                 {/* 1. NO */}
                 <th className="py-3.5 px-3 text-center w-12 border-r border-slate-200/80">
                   NO
                 </th>
                 {/* 2. WILAYAH & DAERAH */}
-                <th 
+                <th
                   onClick={() => handleSort("wilayah")}
                   className="py-3.5 px-4 cursor-pointer hover:bg-slate-100 border-r border-slate-200/80 min-w-[220px]"
                 >
@@ -724,7 +808,7 @@ export default function PerencanaanPelatihanPage() {
                   </div>
                 </th>
                 {/* 3. TARGET PELAKSANAAN */}
-                <th 
+                <th
                   onClick={() => handleSort("target_pelaksanaan")}
                   className="py-3.5 px-3 cursor-pointer hover:bg-slate-100 border-r border-slate-200/80 min-w-[140px] text-center"
                 >
@@ -736,7 +820,7 @@ export default function PerencanaanPelatihanPage() {
                   </div>
                 </th>
                 {/* 4. TAHUN */}
-                <th 
+                <th
                   onClick={() => handleSort("tahun")}
                   className="py-3.5 px-3 cursor-pointer hover:bg-slate-100 border-r border-slate-200/80 min-w-[90px] text-center"
                 >
@@ -764,14 +848,14 @@ export default function PerencanaanPelatihanPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 8 : 7} className="py-14 text-center text-slate-500">
                     <Loader2 className="w-7 h-7 animate-spin mx-auto text-primary mb-2.5" />
                     <span className="font-semibold text-xs">Memuat data perencanaan pelatihan SIPJAKI...</span>
                   </td>
                 </tr>
               ) : paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-14 text-center text-slate-500">
+                  <td colSpan={allowBulkDelete ? 8 : 7} className="py-14 text-center text-slate-500">
                     <div className="max-w-xs mx-auto space-y-2">
                       <FileText className="w-9 h-9 text-slate-400 mx-auto" />
                       <p className="font-bold text-slate-800 text-sm">Tidak ada usulan perencanaan ditemukan</p>
@@ -783,11 +867,23 @@ export default function PerencanaanPelatihanPage() {
                 </tr>
               ) : (
                 paginatedData.map((item, index) => {
-                  const rowNumber = (currentPage - 1) * pageSize + index + 1;
+                  const rowNumber = (safePage - 1) * pageSize + index + 1;
                   const docName = item.dokumen_url || item.dokumen_kak_url || "KAK_Rencana_Pelatihan.pdf";
-                  
+                  const isRowSelected = allowBulkDelete && selection.isSelected(item.id);
+
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/60 transition-colors">
+                    <tr key={item.id} className={`transition-colors ${isRowSelected ? "bg-blue-50/60" : "hover:bg-slate-50/60"}`}>
+                      {allowBulkDelete && (
+                        <td className="py-4 px-3 text-center border-r border-slate-100">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih usulan ${item.id}`}
+                            checked={isRowSelected}
+                            onChange={(e) => selection.toggleRow(item.id, e.target.checked)}
+                            className="w-4 h-4 rounded text-primary focus:ring-primary cursor-pointer"
+                          />
+                        </td>
+                      )}
                       {/* 1. NO */}
                       <td className="py-4 px-3 text-center font-bold text-slate-400 border-r border-slate-100">
                         {rowNumber}
@@ -922,9 +1018,9 @@ export default function PerencanaanPelatihanPage() {
       {showPesertaModal && selectedItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
-            
+
             {/* Modal Header */}
-            <div 
+            <div
               style={{ padding: "18px 24px" }}
               className="flex items-center justify-between border-b border-slate-200 bg-white shrink-0"
             >
@@ -959,11 +1055,10 @@ export default function PerencanaanPelatihanPage() {
             <div className="px-6 pt-3 border-b border-slate-200 bg-slate-50/70 flex items-center gap-2 shrink-0">
               <button
                 onClick={() => setPesertaTab("daftar")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${
-                  pesertaTab === "daftar"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${pesertaTab === "daftar"
                     ? "bg-white text-blue-700 border-blue-600 shadow-2xs"
                     : "text-slate-500 hover:text-slate-800 border-transparent"
-                }`}
+                  }`}
               >
                 <Users className="w-4 h-4" />
                 <span>Daftar Peserta Terdaftar ({pesertaList.length})</span>
@@ -971,11 +1066,10 @@ export default function PerencanaanPelatihanPage() {
 
               <button
                 onClick={() => setPesertaTab("tambah_internal")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${
-                  pesertaTab === "tambah_internal"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${pesertaTab === "tambah_internal"
                     ? "bg-white text-blue-700 border-blue-600 shadow-2xs"
                     : "text-slate-500 hover:text-slate-800 border-transparent"
-                }`}
+                  }`}
               >
                 <Plus className="w-4 h-4" />
                 <span>+ Tambah Peserta (Skema Internal)</span>
@@ -983,11 +1077,10 @@ export default function PerencanaanPelatihanPage() {
 
               <button
                 onClick={() => setPesertaTab("share_form")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${
-                  pesertaTab === "share_form"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-colors border-b-2 flex items-center gap-2 ${pesertaTab === "share_form"
                     ? "bg-white text-blue-700 border-blue-600 shadow-2xs"
                     : "text-slate-500 hover:text-slate-800 border-transparent"
-                }`}
+                  }`}
               >
                 <Share2 className="w-4 h-4" />
                 <span>Link Form Mandiri (Skema Eksternal)</span>
@@ -996,7 +1089,7 @@ export default function PerencanaanPelatihanPage() {
 
             {/* Tab Contents */}
             <div className="flex-1 overflow-y-auto p-6 space-y-4">
-              
+
               {/* TAB 1: DAFTAR PESERTA & STATUS KELENGKAPAN */}
               {pesertaTab === "daftar" && (
                 <div className="space-y-4">
@@ -1055,11 +1148,10 @@ export default function PerencanaanPelatihanPage() {
                                   <div className="font-mono text-[11px] text-slate-400">NIK: {p.nik}</div>
                                 </td>
                                 <td className="py-3 px-3">
-                                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                    p.skema_pendaftaran?.includes("Internal")
+                                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${p.skema_pendaftaran?.includes("Internal")
                                       ? "bg-purple-50 text-purple-700 border border-purple-200"
                                       : "bg-sky-50 text-sky-700 border border-sky-200"
-                                  }`}>
+                                    }`}>
                                     {p.skema_pendaftaran || "Internal (Batch)"}
                                   </span>
                                   <div className="text-[10px] text-slate-400 truncate max-w-[150px] mt-0.5">
@@ -1073,7 +1165,7 @@ export default function PerencanaanPelatihanPage() {
                                       <span>Syarat Lengkap</span>
                                     </span>
                                   ) : (
-                                    <span 
+                                    <span
                                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200"
                                       title={p.kelengkapan_rincian || "Syarat belum lengkap"}
                                     >
@@ -1317,7 +1409,7 @@ export default function PerencanaanPelatihanPage() {
             </div>
 
             {/* Modal Footer */}
-            <div 
+            <div
               style={{ padding: "14px 24px", backgroundColor: "#F8FAFC" }}
               className="border-t border-slate-200 flex items-center justify-between shrink-0"
             >
@@ -1342,9 +1434,9 @@ export default function PerencanaanPelatihanPage() {
       {showUploadSyaratModal && selectedPeserta && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-[540px] overflow-hidden animate-in zoom-in-95 duration-150">
-            
+
             {/* Header */}
-            <div 
+            <div
               style={{ padding: "18px 24px" }}
               className="flex items-center justify-between border-b border-slate-100 bg-white shrink-0"
             >
@@ -1430,7 +1522,7 @@ export default function PerencanaanPelatihanPage() {
               </div>
 
               {/* Footer */}
-              <div 
+              <div
                 style={{ padding: "16px 24px", backgroundColor: "#F8FAFC" }}
                 className="border-t border-slate-200 flex items-center justify-end gap-2.5"
               >
@@ -1461,9 +1553,9 @@ export default function PerencanaanPelatihanPage() {
       {showEditModal && selectedItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-[580px] overflow-hidden animate-in zoom-in-95 duration-150">
-            
+
             {/* Header */}
-            <div 
+            <div
               style={{ padding: "18px 24px" }}
               className="flex items-center justify-between border-b border-slate-100 bg-white shrink-0"
             >
@@ -1581,7 +1673,7 @@ export default function PerencanaanPelatihanPage() {
               </div>
 
               {/* Footer */}
-              <div 
+              <div
                 style={{ padding: "18px 24px", backgroundColor: "#F8FAFC" }}
                 className="border-t border-slate-200 flex items-center justify-between shrink-0"
               >
@@ -1619,9 +1711,9 @@ export default function PerencanaanPelatihanPage() {
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-[580px] overflow-hidden animate-in zoom-in-95 duration-150">
-            
+
             {/* Header */}
-            <div 
+            <div
               style={{ padding: "18px 24px" }}
               className="flex items-center justify-between border-b border-slate-100 bg-white shrink-0"
             >
@@ -1734,7 +1826,7 @@ export default function PerencanaanPelatihanPage() {
               </div>
 
               {/* Footer */}
-              <div 
+              <div
                 style={{ padding: "18px 24px", backgroundColor: "#F8FAFC" }}
                 className="border-t border-slate-200 flex items-center justify-between shrink-0"
               >
@@ -1772,7 +1864,7 @@ export default function PerencanaanPelatihanPage() {
       {showDocModal && selectedItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-[500px] overflow-hidden animate-in zoom-in-95 duration-150">
-            <div 
+            <div
               style={{ padding: "18px 24px" }}
               className="flex items-center justify-between border-b border-slate-100 bg-white"
             >
@@ -1836,7 +1928,7 @@ export default function PerencanaanPelatihanPage() {
       {/* ========================================================================= */}
       {showDeleteModal && selectedItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-          <div 
+          <div
             style={{ padding: "28px 24px" }}
             className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-[420px] text-center animate-in zoom-in-95 duration-150"
           >
@@ -1847,7 +1939,7 @@ export default function PerencanaanPelatihanPage() {
             <h3 className="text-base font-black text-slate-900 mb-1.5">
               Hapus Data Usulan Rencana?
             </h3>
-            
+
             <p className="text-xs text-slate-500 mb-6 leading-relaxed">
               Apakah Anda yakin ingin menghapus usulan perencanaan pelatihan TA <strong className="text-slate-800 font-bold">{selectedItem.tahun}</strong> ({selectedItem.target_pelaksanaan} Paket)? Tindakan ini tidak dapat dibatalkan.
             </p>
@@ -1943,6 +2035,19 @@ export default function PerencanaanPelatihanPage() {
           </div>
         </div>
       )}
+
+      <BulkDeleteDialog
+        isOpen={showBulkDeleteModal}
+        onClose={() => setShowBulkDeleteModal(false)}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isSubmitting}
+        entityLabel="usulan perencanaan"
+        items={selectedItemsList.map((item) => ({
+          id: item.id,
+          label: `TA ${item.tahun} — ${item.kab_kota || "KABUPATEN BOGOR"} (${item.target_pelaksanaan} ${item.satuan_target || "Pelaksanaan"})`,
+          subLabel: `ID: ${item.id} • ${item.dokumen_url || item.dokumen_kak_url || "-"}`
+        }))}
+      />
 
     </div>
   );

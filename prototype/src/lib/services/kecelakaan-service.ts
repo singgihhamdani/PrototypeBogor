@@ -179,6 +179,32 @@ export async function deleteKecelakaan(id: string): Promise<{ success: boolean; 
   return { success: true };
 }
 
+export async function bulkDeleteKecelakaan(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client as any)
+          .from("kecelakaan_kerja")
+          .delete()
+          .in("id", ids);
+
+        if (error) throw error;
+        return { success: true, count: ids.length };
+      }
+    } catch (err: any) {
+      console.error("Error bulk deleting Kecelakaan on Supabase:", err);
+      return { success: false, count: 0, error: err.message || "Gagal menghapus data kecelakaan terpilih" };
+    }
+  }
+
+  return { success: true, count: ids.length };
+}
+
 export async function batchInsertKecelakaan(items: KecelakaanInsert[]): Promise<{ success: boolean; count: number; error?: string }> {
   if (isSupabaseConfigured() && items.length > 0) {
     try {

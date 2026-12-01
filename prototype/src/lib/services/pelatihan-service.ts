@@ -409,6 +409,65 @@ export async function deleteParticipant(
   }
 }
 
+export async function bulkDeleteParticipants(
+  targets: Array<{ agendaId: string; nik: string }>
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (targets.length === 0) return { success: true, count: 0 };
+
+  // Update in-memory fallback
+  for (const target of targets) {
+    for (const t of fallbackTrainings) {
+      if (!target.agendaId || t.id === target.agendaId) {
+        const initialLen = t.participants.length;
+        t.participants = t.participants.filter(p => p.nik !== target.nik);
+        if (t.participants.length < initialLen) {
+          t.registered = t.participants.length;
+          t.passed = t.participants.filter(p => p.status === "Lulus").length;
+        }
+      }
+    }
+  }
+
+  if (!isSupabaseConfigured()) {
+    return { success: true, count: targets.length };
+  }
+
+  try {
+    const client = createClient();
+    if (!client) return { success: true, count: targets.length };
+
+    const groupedByAgenda = new Map<string, string[]>();
+    const ungroupedNiks: string[] = [];
+    for (const t of targets) {
+      if (t.agendaId) {
+        const list = groupedByAgenda.get(t.agendaId) || [];
+        list.push(t.nik);
+        groupedByAgenda.set(t.agendaId, list);
+      } else {
+        ungroupedNiks.push(t.nik);
+      }
+    }
+
+    for (const [agendaId, niks] of groupedByAgenda.entries()) {
+      await (client.from("pelatihan_peserta") as any)
+        .delete()
+        .eq("agenda_id", agendaId)
+        .in("nik", niks);
+    }
+
+    if (ungroupedNiks.length > 0) {
+      await (client.from("pelatihan_peserta") as any)
+        .delete()
+        .in("nik", ungroupedNiks);
+    }
+
+    return { success: true, count: targets.length };
+  } catch (err: any) {
+    console.error("Gagal bulk hapus peserta di Supabase:", err);
+    return { success: false, count: 0, error: err.message };
+  }
+}
+
 export async function validateParticipantDpu(
   agendaId: string,
   participantNik: string
@@ -1154,6 +1213,34 @@ export async function deletePerencanaanPelatihanSipjaki(
   return { success: true };
 }
 
+export async function bulkDeletePerencanaanPelatihanSipjaki(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client as any)
+          .from("pelatihan_perencanaan_sipjaki")
+          .delete()
+          .in("id", ids);
+
+        if (error) {
+          console.warn("Gagal bulk hapus pelatihan_perencanaan_sipjaki di Supabase:", error.message);
+          return { success: false, count: 0, error: error.message };
+        }
+      }
+    } catch (err: any) {
+      console.warn("Exception saat bulkDeletePerencanaanPelatihanSipjaki:", err.message);
+      return { success: false, count: 0, error: err.message };
+    }
+  }
+
+  return { success: true, count: ids.length };
+}
+
 // =============================================================================
 // 4. STANDARISASI MODUL LAPORAN PELATIHAN & SERTIFIKASI TKK (SIPJAKI PUSAT)
 // =============================================================================
@@ -1306,6 +1393,34 @@ export async function deleteLaporanPelatihanSipjaki(
   }
 
   return { success: true };
+}
+
+export async function bulkDeleteLaporanPelatihanSipjaki(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client as any)
+          .from("pelatihan_laporan_sipjaki")
+          .delete()
+          .in("id", ids);
+
+        if (error) {
+          console.warn("Gagal bulk hapus pelatihan_laporan_sipjaki di Supabase:", error.message);
+          return { success: false, count: 0, error: error.message };
+        }
+      }
+    } catch (err: any) {
+      console.warn("Exception saat bulkDeleteLaporanPelatihanSipjaki:", err.message);
+      return { success: false, count: 0, error: err.message };
+    }
+  }
+
+  return { success: true, count: ids.length };
 }
 
 // =============================================================================
@@ -1554,5 +1669,35 @@ export async function deleteRekapitulasiPelatihanSipjaki(
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message || "Gagal menghapus data rekapitulasi." };
+  }
+}
+
+export async function bulkDeleteRekapitulasiPelatihanSipjaki(
+  ids: string[]
+): Promise<{ success: boolean; count: number; error?: string }> {
+  if (ids.length === 0) return { success: true, count: 0 };
+
+  try {
+    const idSet = new Set(ids);
+    localRekapitulasiList = localRekapitulasiList.filter(r => !idSet.has(r.id));
+
+    if (isSupabaseConfigured()) {
+      const client = createClient();
+      if (client) {
+        const { error } = await (client as any)
+          .from("pelatihan_rekapitulasi_sipjaki")
+          .delete()
+          .in("id", ids);
+
+        if (error) {
+          console.warn("Gagal bulk hapus pelatihan_rekapitulasi_sipjaki di Supabase:", error.message);
+          return { success: false, count: 0, error: error.message };
+        }
+      }
+    }
+
+    return { success: true, count: ids.length };
+  } catch (err: any) {
+    return { success: false, count: 0, error: err.message || "Gagal menghapus data rekapitulasi terpilih." };
   }
 }

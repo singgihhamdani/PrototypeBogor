@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import ModuleHeader from "@/components/layout/module-header";
 import PerencanaanSubtabNav from "@/components/tertib/perencanaan-subtab-nav";
 import { TertibType, TERTIB_CONFIGS } from "@/lib/tertib-config";
@@ -7,7 +7,8 @@ import { mockTimelineRecords, TimelineRecord } from "@/data/tertib-mock-data";
 import { 
   StatusBadge, FileUploader, DataTableView, 
   ModalForm, ColumnDef, BatchImportModal,
-  DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar
+  DocStatusBadge, DocumentUploadMiniModal, DocCompletionBar,
+  BulkDeleteDialog
 } from "@/components/common";
 import { 
   Calendar, Plus, Download, FileText, Clock, 
@@ -17,12 +18,15 @@ import {
 import { TEMPLATE_PERENCANAAN_TIMELINE } from "@/lib/sipjaki-templates";
 import { logDataActivity } from "@/lib/audit-log";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { useAuth, canBulkDelete } from "@/lib/mock-auth";
 
 interface PerencanaanTimelineViewProps {
   tertibType: TertibType;
 }
 
 export default function PerencanaanTimelineView({ tertibType }: PerencanaanTimelineViewProps) {
+  const { user } = useAuth();
+  const allowBulkDelete = canBulkDelete(user, "supervision");
   const config = TERTIB_CONFIGS[tertibType];
   const [data, setData] = useState<TimelineRecord[]>(() =>
     mockTimelineRecords.filter((r) => r.tertibType === tertibType).map((r) => ({
@@ -58,6 +62,9 @@ export default function PerencanaanTimelineView({ tertibType }: PerencanaanTimel
   // Delete Confirmation State
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<TimelineRecord | null>(null);
+  const [bulkDeleteRows, setBulkDeleteRows] = useState<TimelineRecord[]>([]);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const clearBulkSelectionRef = useRef<(() => void) | null>(null);
 
   // Form State Tambah
   const [formKegiatan, setFormKegiatan] = useState("");
@@ -311,6 +318,45 @@ export default function PerencanaanTimelineView({ tertibType }: PerencanaanTimel
     setShowDeleteConfirm(false);
     setDeletingRecord(null);
     alert(`Jadwal pengawasan berhasil dihapus dari perencanaan.`);
+  };
+
+  // Handler Eksekusi Hapus Massal Timeline
+  const handleConfirmBulkDelete = async () => {
+    if (bulkDeleteRows.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const ids = bulkDeleteRows.map((r) => r.id);
+      if (isSupabaseConfigured()) {
+        try {
+          const supabase = createClient();
+          if (supabase) {
+            await (supabase as any)
+              .from("pengawasan_timeline_perencanaan")
+              .delete()
+              .in("id", ids);
+          }
+        } catch (err) {
+          console.warn("Supabase bulk delete timeline error:", err);
+        }
+      }
+      const idSet = new Set(ids);
+      setData((prev) => prev.filter((item) => !idSet.has(item.id)));
+      logDataActivity({
+        action: "delete",
+        module: `Perencanaan Timeline (${config.shortTitle})`,
+        format: "db",
+        fileName: "pengawasan_timeline_perencanaan",
+        recordCount: ids.length,
+        user: user?.name || "Admin Perencanaan Jakon",
+        status: "success",
+        details: `Hapus massal ${ids.length} jadwal pengawasan`
+      });
+      clearBulkSelectionRef.current?.();
+      setBulkDeleteRows([]);
+      alert(`${ids.length} jadwal pengawasan berhasil dihapus dari perencanaan.`);
+    } finally {
+      setIsBulkDeleting(false);
+    }
   };
 
   // Kolom Tabel Harmonisasi SIPJAKI & SIJAKON
@@ -730,6 +776,12 @@ export default function PerencanaanTimelineView({ tertibType }: PerencanaanTimel
           { key: "dokumenJadwal", label: "Dokumen KAK / Jadwal" },
           { key: "status", label: "Status Pelaksanaan" }
         ]}
+        selectable={allowBulkDelete}
+        bulkEntityLabel="jadwal pengawasan"
+        onBulkDelete={(rows, clearSelection) => {
+          clearBulkSelectionRef.current = clearSelection;
+          setBulkDeleteRows(rows);
+        }}
         actionsHeader="AKSI"
         actionsRender={(row) => (
           <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
@@ -1453,6 +1505,20 @@ export default function PerencanaanTimelineView({ tertibType }: PerencanaanTimel
           onSave={handleSaveUploadedDoc}
         />
       )}
+
+      {/* Dialog Konfirmasi Hapus Massal Timeline */}
+      <BulkDeleteDialog
+        isOpen={bulkDeleteRows.length > 0}
+        onClose={() => setBulkDeleteRows([])}
+        onConfirm={handleConfirmBulkDelete}
+        isLoading={isBulkDeleting}
+        entityLabel="jadwal pengawasan"
+        items={bulkDeleteRows.map((r) => ({
+          id: r.id,
+          label: r.kegiatan,
+          subLabel: `${r.periode} (${r.bulanMulai} - ${r.bulanSelesai}) • TA ${r.tahun}`
+        }))}
+      />
 
       {/* Modal Batch Import Excel */}
       <BatchImportModal
